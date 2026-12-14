@@ -4,6 +4,61 @@ JiSpr's real-voice benchmark is deliberately local. Put audio, manifests,
 frozen transcripts, blind reviews, and raw reports under `benchmarks/private/`;
 Git ignores that directory.
 
+## Automatic writing comparison
+
+To repeat the text-only benchmark, load `s1-mini-mlx` (MLX 8-bit) and
+`qwen/qwen4-35b-a3b` (GGUF Q4_K_M) in LM Studio with 4,096 tokens of context
+each. Start its local server at `http://localhost:1234/v1`. From the repository
+root, run the following command.
+
+```bash
+uv run --no-sync python -m benchmarks.compare_writing --runs 3
+```
+
+The script uses [24 synthetic English transcripts](dictation_polish.jsonl)
+and an empty temporary vocabulary. It skips settings discovery, history,
+microphone access, speech recognition and insertion. The default report
+`benchmarks/private/writing.json` includes outputs, timings, warnings and
+writing routes. The script leaves model loading and unloading to LM Studio.
+
+### Local results on December 14, 2026
+
+On an M5 Max with 128 GB of unified memory, S1-mini took 7.1 seconds to
+load and Qwen4 took 7.9 seconds. Both stayed loaded for the timed tests.
+The table shows warm cleanup time in milliseconds. P95 is the 95th percentile.
+
+| Test | Median | P95 | Exact matches | Protected terms kept |
+|---|---:|---:|---:|---:|
+| S1-mini on raw transcripts | 38.15 | 64.14 | 22/24 | 30/31 |
+| Qwen4 on raw transcripts | 236.99 | 467.29 | 16/24 | 31/31 |
+| JiSpr rules only | 0.05 | 0.15 | 2/24 | 31/31 |
+| JiSpr with S1-mini | 36.75 | 55.09 | 22/24 | 31/31 |
+| JiSpr with Qwen4 | 211.77 | 354.97 | 21/24 | 31/31 |
+| JiSpr with automatic routing | 33.94 | 248.55 | 23/24 | 31/31 |
+
+- **Direct comparison.** Each model received one warmup and three shuffled
+  rounds with alternating request order, giving 72 timed calls per model.
+  Both used temperature zero. S1-mini used its normalization prompt and
+  Qwen4 used JiSpr's cleanup prompt with reasoning disabled. Each model
+  returned identical results across the three rounds.
+- **JiSpr comparison.** Each of the four modes ran once per example through
+  the production polisher with English and medium cleanup. S1-mini received
+  raw input. Qwen4 received rules-cleaned text at temperature 0.2. The four
+  email examples used email style. The remaining examples used default style,
+  four each for plain speech, corrections, numbers, technical text and fillers.
+- **Scoring.** The first output for each example counts once. Exact matches
+  include case, punctuation and internal line breaks after trimming outer
+  whitespace. Protected terms are checked separately because ordinary word
+  scoring can miss path changes. One acceptable phrasing can differ from the
+  reference. This small sample measures English cleanup only.
+
+Automatic routing accepted 19 S1-mini outputs and four Qwen4 email outputs.
+On the remaining example S1-mini changed `../src` to `/src`. JiSpr rejected
+the change and kept the correct path using rules. The resulting sentence
+lacked the initial capital and final period. Treat the small median difference
+between S1-mini and automatic routing as run-to-run variation. Qwen4's longer
+calls are visible at P95.
+
 ## Corpus
 
 Create 24 English recordings: six general dictations, six proper-name/technical
@@ -19,7 +74,20 @@ Copy `corpus.example.jsonl` to `benchmarks/private/corpus.jsonl`. Each line is:
 
 ## Stage 1: freeze Parakeet v3 and compare polishers
 
-Load the three Q4 GGUFs in LM Studio and use their exact `/v1/models` IDs:
+To compare local rules and the S1-mini completion path, load S1-mini in LM
+Studio and use its exact model ID. Rules alone require no server. Non-streaming
+cases report total latency and leave time to first token empty. The report
+separates rules fallbacks from completed model calls. Check number and path
+multiplicity, capitalization and punctuation placement when reviewing examples.
+
+```bash
+uv run local-flow benchmark-models benchmarks/private/corpus.jsonl \
+  --output benchmarks/private/rules-and-s1 \
+  --polisher rules --polisher s1-mini-mlx --runs 3
+```
+
+For a separate comparison of streaming chat models, load the three Q4 GGUFs
+in LM Studio and use their exact `/v1/models` IDs.
 
 ```bash
 uv run local-flow benchmark-models benchmarks/private/corpus.jsonl \

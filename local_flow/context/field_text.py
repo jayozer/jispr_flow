@@ -135,6 +135,12 @@ class MacAXFieldText(FieldTextProvider):
             if err or focused is None:
                 return FieldContext()
 
+            if hasattr(AS, "kAXSubroleAttribute"):
+                _, role = AS.AXUIElementCopyAttributeValue(focused, AS.kAXSubroleAttribute, None)
+                if role == "AXSecureTextField":
+                    return FieldContext()
+            if hasattr(AS, "AXUIElementSetMessagingTimeout"):
+                AS.AXUIElementSetMessagingTimeout(focused, 0.05)
             err, value = AS.AXUIElementCopyAttributeValue(
                 focused, AS.kAXValueAttribute, None
             )

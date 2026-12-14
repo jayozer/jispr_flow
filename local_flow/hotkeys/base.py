@@ -108,13 +108,25 @@ class CallbackDispatcher:
     """
 
     def __init__(self) -> None:
-        self._queue: queue.Queue[Callable[[], None]] = queue.Queue()
-        thread = threading.Thread(target=self._worker, daemon=True)
-        thread.start()
+        self._queue: queue.Queue[Callable[[], None] | None] = queue.Queue()
+        self._closed = False
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._worker, name="jispr-callback", daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        """Drain accepted callbacks and join before the session reports that it stopped."""
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                self._queue.put(None)
+        self._thread.join()
 
     def _worker(self) -> None:
         while True:
             fn = self._queue.get()
+            if fn is None:
+                return
             try:
                 fn()
             except Exception as exc:  # a failing callback must not kill dispatch
@@ -132,7 +144,9 @@ class CallbackDispatcher:
         (e.g. "process this utterance's PCM"), where :meth:`wrap`'s
         fixed-callback shape doesn't fit.
         """
-        self._queue.put(fn)
+        with self._lock:
+            if not self._closed:
+                self._queue.put(fn)
 
     def wrap(self, fn: Callable[[], None] | None) -> Callable[[], None] | None:
         if fn is None:

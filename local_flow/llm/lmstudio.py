@@ -77,7 +77,9 @@ class LMStudioClient(ChatClient):
                 "machine you trust on your own network.",
                 base_url,
             )
-        self._client = httpx.Client(timeout=timeout, transport=transport)
+        # Dictation must go directly to the configured local server, even
+        # when the shell or macOS sets an HTTP proxy.
+        self._client = httpx.Client(timeout=timeout, transport=transport, trust_env=False)
         # True once `resolve_model` auto-picked `self.model` (as opposed to a
         # user-configured id): only auto-picked ids may be dropped and
         # re-listed when they go stale (see `chat`).
@@ -221,14 +223,27 @@ class LMStudioClient(ChatClient):
                 f"LM Studio response from {self.base_url} contained no choices.",
                 hint="Make sure a chat-capable (instruct) model is loaded.",
             )
-        message = choices[0].get("message") if isinstance(choices[0], dict) else None
+        choice = choices[0]
+        if isinstance(choice, dict) and choice.get("finish_reason") not in (None, "stop"):
+            raise LMStudioResponseError("LM Studio returned an incomplete response.")
+        message = choice.get("message") if isinstance(choice, dict) else None
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str):
             raise LMStudioResponseError(
                 "LM Studio response was missing message content.",
                 hint="Make sure a chat-capable (instruct) model is loaded.",
             )
+        if any(token in content.lower() for token in ("<think", "</think", "<|", "|>")):
+            raise LMStudioResponseError("LM Studio returned model control tokens.")
         return content.strip()
+
+    @staticmethod
+    def _writing_options(payload: dict[str, object]) -> None:
+        # LM Studio defaults to high reasoning on Qwen4. Dictation needs only
+        # the edited text, including when measuring the streaming benchmark.
+        name = str(payload["model"]).lower().rsplit("/", 1)[-1]
+        if name.startswith("qwen4"):
+            payload["reasoning_effort"] = "none"
 
     def chat_stream(
         self,
@@ -250,6 +265,7 @@ class LMStudioClient(ChatClient):
             "temperature": temperature,
             "stream": True,
         }
+        self._writing_options(payload)
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
 
@@ -332,6 +348,7 @@ class LMStudioClient(ChatClient):
             "temperature": temperature,
             "stream": False,
         }
+        self._writing_options(payload)
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
 

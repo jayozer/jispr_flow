@@ -127,3 +127,17 @@ def test_constructor_uses_installed_modules(monkeypatch):
     assert transcriber.model_name == "local-model"
     assert len(locks) == 1
     assert type(locks[0]).__name__ == "RLock"
+
+
+def test_live_warmup_requires_local_weights_and_runs_once(tmp_path):
+    transcriber = _transcriber(["private"])
+    transcriber.prepare_live()
+    transcriber.model_name = str(tmp_path)
+    (tmp_path / "config.json").touch()
+    transcriber.prepare_live()
+    assert not transcriber._mlx_whisper.calls
+    (tmp_path / "weights.safetensors").touch()
+    transcriber.prepare_live()
+    transcriber.prepare_live()
+    assert len(transcriber._mlx_whisper.calls) == 1
+    assert "initial_prompt" not in transcriber._mlx_whisper.calls[0][1]

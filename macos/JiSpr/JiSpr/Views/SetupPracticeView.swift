@@ -57,6 +57,14 @@ struct SetupPracticeView: View {
             VStack(alignment: .leading, spacing: 9) {
                 evidence("Recording detected", complete: model.practiceSawRecording)
                 evidence("Dictated words arrived in this field", complete: model.canFinish)
+                if let elapsed = model.practiceArrivalMS {
+                    Label(
+                        "\(model.practiceTimingLabel) · \(elapsed.formatted(.number.precision(.fractionLength(0)))) ms",
+                        systemImage: "stopwatch"
+                    )
+                    .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                    .help("Approximate time until the matching text reached the practice field.")
+                }
             }
             if model.engineState == .error || model.engineState == .warning {
                 Label(model.engineDetail, systemImage: "exclamationmark.triangle")

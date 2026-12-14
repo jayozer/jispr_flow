@@ -272,3 +272,22 @@ def test_eof_and_shutdown_close_downloads_and_ignore_late_progress(tmp_path, shu
     before = output.getvalue()
     managers[0].on_progress({"state": "completed"})
     assert output.getvalue() == before
+
+
+def test_automatic_writing_roles_survive_guided_speech_model_change(tmp_path):
+    host, output, _, _ = make_host(tmp_path)
+    changes = {
+        "polish_backend": "auto",
+        "lmstudio_model": "prior-manual-choice",
+        "normalizer_model": "s1-mini-mlx",
+        "rewrite_model": "local-rewriter",
+    }
+    command(host, "save_settings", {"changes": changes})
+    assert messages(output)[-1]["result"]["requires_restart"]
+    command(host, "setup_apply", apply_payload(polish_backend="auto"))
+    snapshot = host.snapshot_payload()
+    assert "auto" in snapshot["options"]["polish_backend"]
+    for key, value in changes.items():
+        assert snapshot["settings"][key]["value"] == value
+    assert host.setup.catalog()["polish_backend"] == "auto"
+    host.setup.close()

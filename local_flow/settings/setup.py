@@ -6,6 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
 
+from local_flow.config import VALID_POLISH_BACKENDS
 from local_flow.errors import ConfigError
 from local_flow.settings.controller import SettingsController
 from local_flow.settings.service import is_environment_owned, is_settings_editable
@@ -66,7 +67,10 @@ class GuidedSetup:
                   if not is_settings_editable(snapshot.sources[name])]
         has_polish_preference = snapshot.config_path is not None or any(
             snapshot.sources[name] != "default"
-            for name in ("polish_backend", "lmstudio_model", "lmstudio_base_url")
+            for name in (
+                "polish_backend", "lmstudio_model", "lmstudio_base_url",
+                "normalizer_model", "rewrite_model",
+            )
         )
         return {
             "models": models,
@@ -90,8 +94,8 @@ class GuidedSetup:
             raise ConfigError(model.get("unavailable_reason") or "This model is unavailable.")
         if language not in model["languages"]:
             raise ConfigError("Choose a language supported by the selected speech model.")
-        if polish_backend not in ("rules", "lmstudio"):
-            raise ConfigError("Choose local rules or your configured LM Studio for writing polish.")
+        if polish_backend not in VALID_POLISH_BACKENDS:
+            raise ConfigError("Choose rules, LM Studio or automatic routing for writing polish.")
         backend, path = manager.local_model(model_id)
         changes = {
             "asr_profile": "custom", "asr_backend": backend, "asr_model": str(path),

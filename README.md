@@ -20,27 +20,16 @@ self-corrections, and formats punctuation and spoken numbers. Both run locally.
 
 After [building and launching JiSpr](#new-machine-start-here):
 
-1. Install **FFmpeg**, which Parakeet requires. The bootstrap script installs
-   Python dependencies but does not install this system executable. With
-   [Homebrew](https://brew.sh/):
-
-   ```bash
-   brew install ffmpeg
-   ffmpeg -version
-   ```
-
-   Complete this step before selecting Parakeet. If JiSpr already reported
-   missing FFmpeg, quit and reopen JiSpr after installation.
-2. In LM Studio, download and load
+1. In LM Studio, download and load
    [S1-mini MLX 8-bit](https://huggingface.co/mlx-community/S1-mini-MLX-8bit),
    then start the local server under **Developer → Start Server**.
-3. Open JiSpr **Settings → Models → Speech Recognition**. Set Preset to
+2. Open JiSpr **Settings → Models → Speech Recognition**. Set Preset to
    **custom**, Backend to **mlx-parakeet**, Model to
    `mlx-community/parakeet-tdt-0.6b-v3`, and Language to **en**.
-4. Under **Writing Polish**, select Backend **lmstudio**, click **Refresh**,
+3. Under **Writing Polish**, select Backend **lmstudio**, click **Refresh**,
    and explicitly choose **S1-mini by Superwhisper (s1-mini-mlx)**, or the
    corresponding S1-mini MLX identifier shown by your server.
-5. Click **Save Changes**, wait for **Ready**, then hold **Fn** to dictate.
+4. Click **Save Changes**, wait for **Ready**, then hold **Fn** to dictate.
 
 This setup uses the **custom** recognition preset. For a lighter speech
 model, choose the existing **fast** preset (Whisper Small English) and
@@ -52,6 +41,117 @@ For hardware planning, allow **16 GB of unified memory**, or **24 GB** for
 comfortable multitasking. These are recommendations, not measured minimums.
 Actual response time depends on the Mac, recording length, and whether models
 are already loaded. End-to-end speed comparisons remain to be measured.
+
+## Automatic writing model routing
+
+Use **Automatic (auto)** to keep routine English dictation on S1-mini and
+use Qwen4 for rewrites. This is optional and leaves speech recognition alone.
+
+1. Start the local LM Studio server. Load both models to avoid a cold start.
+2. In **Settings → Models → Writing Polish → Backend**, choose **Automatic (auto)**.
+3. Click **Refresh**. Set **English cleanup** to `s1-mini-mlx` and **Rewriting**
+   to `qwen/qwen4-35b-a3b`, or use the corresponding IDs on your server.
+   Set the recognition language to **en** for routine English dictation.
+4. Click **Save Changes**. After dictating, see **Settings → Advanced →
+   Last Dictation → Writing route** for the result and cleanup time.
+
+JiSpr checks the current task, language, style and cleanup level locally.
+It applies per-app overrides before choosing a model. There is no extra
+model call to classify a sentence. Saying “email” in a sentence doesn't
+switch models. Choosing the email style does.
+
+| Task or setting | Default route |
+|---|---|
+| Developer Mode or cleanup off | Skip model cleanup |
+| Spoken key actions, code commands, dictionary additions or snippet triggers | Local rules |
+| Translation, automatic transforms, custom instructions or styles, high cleanup or email style | Qwen4 |
+| Non-English or automatic language detection | Qwen4 because the language of each utterance is unconfirmed |
+| Light or medium English cleanup with standard default, chat, casual or professional style | S1-mini |
+| Explicit voice commands or edits to selected text | Qwen4 |
+
+Each dictation uses at most one writing model. S1-mini can split long text
+into chunks. If the chosen model times out, fails or changes protected details,
+JiSpr uses local rules for the dictation. A failed selection edit leaves the
+selection intact. Switch back to **lmstudio** for the saved single model or
+**rules** to skip model polish.
+
+On [24 synthetic English examples](benchmarks/README.md#automatic-writing-comparison),
+automatic routing matched 23 references exactly and retained all 31 protected
+terms. Median warm cleanup took 34 ms. Speech recognition, model loading and
+insertion are separate costs.
+
+## Tune dictation on this Mac
+
+See the [synthetic replay results and manual checks](docs/testing/dictation-upgrade.md)
+for a comparison of Small English and Turbo on the same clips.
+
+- **Compare speech models.** Open **Guided Setup & Models → Compare on My Voice**.
+  Record up to three short phrases of 15 seconds each. Include a typical sentence,
+  a correction and a few names. Select verified local models for your language.
+  Compare exact spellings alongside median recognition time. The app pauses
+  dictation during recording and comparison. Audio stays in memory and is
+  discarded when you clear or close the comparison. Your active model stays
+  selected until you explicitly apply a different one.
+- **Watch the delay.** In **Settings → Advanced → Last Dictation**, check the time
+  from key release or detected end of speech through insertion dispatch. Queue
+  includes capture shutdown and recovery work. The total excludes the destination
+  app's rendering time. A model's recognition time alone excludes cleanup and paste.
+  JiSpr warms local MLX Whisper folders and loaded Parakeet models on their inference
+  workers. Appearance changes apply without rebuilding the engine.
+- **Limit cleanup time.** In **Models**, set `live_polish_timeout` in seconds.
+  For example, try `0.3` with a responsive local model. If time runs out, JiSpr
+  uses the rule-based text once and discards late output. The default `0` keeps
+  the normal server timeout. This limit applies to live dictation.
+- **See drafts while holding Fn.** Choose **Writing → Streaming → live-preview**.
+  The pill displays provisional text. Release the key for one final recognition
+  of the full recording. Drafts never type into the field. In hands-free mode
+  **Advanced → Adaptive pauses** starts at 360 ms and allows more time after
+  hesitations, up to your silence cutoff. Shorter configured cutoffs still win.
+- **Teach the app your vocabulary.** Add a bundle identifier, such as
+  `com.apple.dt.Xcode`, in **App Modes**. Choose a cleanup level and style or
+  inherit the defaults. Add relevant spellings, one per line. When context styles
+  are enabled, these terms and approved corrections for that exact app can guide
+  recognition. JiSpr limits app hints to 32 terms and 500 characters before
+  adding the global dictionary. Profiles live in `app_profiles.json`.
+- **Dictate code and paths.** Choose **Developer Mode** (`cleanup_level = "literal"`)
+  globally or for one app. This retains the recognizer's text and bypasses cleanup,
+  substitutions, translation, snippets, dictionary commands and spoken key actions.
+  The global setting takes precedence over app overrides. Recognition itself can
+  still add punctuation or mishear a term.
+- **Translate locally.** In **Writing**, set a target language such as `French`.
+  Enable cleanup and choose **Automatic (auto)** or a single general-purpose
+  model in LM Studio. Leave the target empty to switch translation off.
+  Rules, an unavailable model or S1-mini alone leave the original language intact.
+- **Insert today's date or copied text.** Snippets can include `{date}` (YYYY-MM-DD),
+  `{time}` (24-hour HH:MM) or `{clipboard}` (plain text, up to 32,000 characters).
+  A matching spoken trigger expands the template after cleanup. Clipboard
+  expansions skip saved dictation history and stay out of the writing request.
+  They can still appear in session review and the destination app.
+
+### Recover a dictation
+
+If the destination app, accessible field or caret changes during processing,
+JiSpr holds the result when it can detect the change. **Copied** means the text
+is on the clipboard. Use the menu bar's **Last Dictation → Paste Last** or
+**Copy Last** to recover it. The last result is kept in memory for this engine
+session. **Undo Last Dictation** and **Restore Raw Transcript** require an
+unchanged, verifiable insertion at the caret in the original field. These actions
+decline when the target lacks the required Accessibility support, an existing
+selection was replaced or the dictation included key actions.
+
+**Writing → Preserve clipboard** restores the previous macOS pasteboard after a
+short wait unless another copy intervenes. It is optional because some apps
+take longer to consume a paste. Clipboard-only delivery leaves the text available.
+
+### Optional Apple speech engine
+
+On macOS 26 or later, install a language in **System Settings → Keyboard →
+Dictation**. In JiSpr's **Models**, choose the custom preset and **Apple
+Dictation**, then set a specific language such as `en` or `en-US`. The bundled
+helper uses installed on-device speech assets. It accepts microphone audio and
+mono 16-bit WAV input. It never downloads language packs. Switch to a different
+local engine if your language isn't installed. The Python adapter uses
+`JISPR_APPLE_SPEECH_HELPER`, which the native app sets automatically.
 
 ## New machine? Start here
 
@@ -171,7 +271,9 @@ assistant prefix automatically. It uses LM Studio's
 [raw completion endpoint](https://lmstudio.ai/docs/developer/openai-compat/completions),
 so the LM Studio chat thinking toggle does not affect JiSpr's requests.
 
-Supported behavior and limits:
+The following limits apply when S1-mini is your only writing model.
+[Automatic routing](#automatic-writing-model-routing) sends rewrites and
+multilingual tasks to a second model.
 
 - **English only.** A configured non-English ASR language uses rules. `auto`
   does not identify the transcript language for polish; use S1-mini with English
@@ -288,11 +390,12 @@ speech recognition and uses LM Studio only for optional text cleanup and
 transforms.
 
 Parakeet v3 is also loaded directly by JiSpr; LM Studio never receives audio.
-Install its adapter and FFmpeg, then select it as a custom backend:
+Live 16 kHz PCM goes directly to MLX. File imports and sample-rate conversion
+still require FFmpeg (`brew install ffmpeg`). To use the custom backend, install
+the adapter with the other extras:
 
 ```bash
-brew install ffmpeg
-uv sync --extra parakeet-asr
+uv sync --all-extras
 ```
 
 ```toml
@@ -302,9 +405,14 @@ asr_model = "mlx-community/parakeet-tdt-0.6b-v3"
 asr_language = "auto"
 ```
 
-Parakeet v3 manages multilingual recognition itself. It does not currently
-accept JiSpr's Whisper vocabulary prompt; dictionary terms are still supplied
-to local polish and deterministically enforced on the final text.
+Parakeet v3 detects its supported languages automatically. With
+`parakeet_boost = true`, the adapter uses beam search to favor up to 64
+prioritized terms. Test it with your own phrases because it can add latency
+and bias similar words. Dictionary enforcement still runs after cleanup.
+The optional [Parakeet Ultra MLX conversion by ramakairi](https://huggingface.co/ramakairi/parakeet-ultra-mlx)
+is based on [Moondream's Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra)
+and listed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+Guided Setup verifies its pinned configuration and weights before selection.
 
 ## Recognition profiles
 
@@ -491,17 +599,27 @@ xcodegen generate --spec macos/JiSpr/project.yml   # first time / after project.
 
 ### 4. Grant permissions, then restart the app
 
-On first launch, grant **JiSpr** the following in
-**System Settings → Privacy & Security**:
+For daily use, launch the bundled release from **Applications**. The Debug
+build runs the engine from the project environment, which can receive separate
+macOS permission checks.
 
-- **Microphone**
-- **Accessibility**
-- **Input Monitoring** (use the *Request Access* button in JiSpr's General settings)
+1. Open **JiSpr → Settings → General → Permissions**. Click **Request Access**
+   for each missing item. Allow Microphone for recording, Accessibility for
+   insertion and Input Monitoring for the Fn shortcut.
+2. Use **Open Settings** for a permission you previously denied. If the
+   Accessibility or Input Monitoring list still points to an older copy,
+   remove that JiSpr entry and use **+** to add `/Applications/JiSpr.app`.
+3. Quit JiSpr completely and reopen it from **Applications**. Confirm that
+   the Fn warning clears, then try a short dictation in an empty text field.
 
-> **Restart JiSpr after granting.** The global Fn hotkey tap is created at launch,
-> so a running instance will not pick up a new grant — the
-> *"Fn hotkey needs permission"* banner clears only after you quit and reopen the
-> app, even though the toggles already read *Granted*.
+To check the installed app without recording, quit JiSpr first. The following
+command asks the app to report its own macOS permission status and exit.
+
+```bash
+report=$(mktemp -t jispr-permissions)
+open -g -W --stdout "$report" /Applications/JiSpr.app --args --check-permissions
+cat "$report"
+```
 
 ### 5. Configure the models in Settings
 
@@ -510,11 +628,11 @@ JiSpr has **two independent model stages** — don't confuse them:
 | Stage | Where | Value |
 |---|---|---|
 | Speech recognition (voice → text) | Settings → Models → **Speech Recognition** | Backend `mlx-parakeet`, model `mlx-community/parakeet-tdt-0.6b-v3`; or a Whisper preset |
-| Writing polish (text → clean text) | Settings → Models → **Writing Polish** | Backend `lmstudio`, model `s1-mini-mlx` for English cleanup; or Gemma for general rewriting |
+| Writing polish (text → clean text) | Settings → Models → **Writing Polish** | [Automatic routing](#automatic-writing-model-routing) for S1-mini and Qwen4, `lmstudio` for one model, or `rules` |
 
 - If a speech model won't fully load under the **custom** preset, switch
   **Preset → accuracy**.
-- In **Writing Polish**, set the backend to `lmstudio`, click **Refresh**, and
+- For a single model, set **Writing Polish** to `lmstudio`, click **Refresh**, and
   **explicitly select** your polish model (e.g. `s1-mini-mlx`). Leaving it
   blank auto-selects the first loaded model, which can be the wrong one when an
   embedding model is also loaded in LM Studio.
@@ -552,8 +670,10 @@ overrides application defaults.
 | Setting | Values / purpose |
 |---|---|
 | `LOCAL_FLOW_ASR_PROFILE` | `accuracy`, `fast`, or `custom` |
-| `LOCAL_FLOW_POLISH_BACKEND` | `lmstudio` or deterministic `rules` |
-| `LOCAL_FLOW_LMSTUDIO_MODEL` | loaded local instruct model; empty auto-selects |
+| `LOCAL_FLOW_POLISH_BACKEND` | `auto` by task, `lmstudio` for one model, or deterministic `rules` |
+| `LOCAL_FLOW_NORMALIZER_MODEL` | English cleanup model in automatic mode, default `s1-mini-mlx` |
+| `LOCAL_FLOW_REWRITE_MODEL` | General model in automatic mode, default `qwen/qwen4-35b-a3b` |
+| `LOCAL_FLOW_LMSTUDIO_MODEL` | Single model for `lmstudio`. An empty value auto-selects |
 | `LOCAL_FLOW_LMSTUDIO_SYSTEM_PROMPT` | optional extra cleanup instructions |
 | `LOCAL_FLOW_MODE` | `push-to-talk` or `hands-free` |
 | `LOCAL_FLOW_HOTKEY` | `fn`, `space`, `f9`, or another supported key |
@@ -572,8 +692,8 @@ history, dictionaries, notes, or generated audio.
 On macOS, grant the process you launch—your terminal for CLI use, or **JiSpr**
 for the native beta—**Microphone**, **Accessibility**, and **Input Monitoring**
 access under System Settings → Privacy & Security, then restart it.
-In JiSpr, open **General → Permissions** and click **Request Access** first; this
-registers the native app so it appears in the corresponding macOS privacy list.
+In JiSpr, open **General → Permissions** and click **Request Access** to make
+the app appear in the corresponding macOS privacy list.
 
 Settings writes validated TOML only. Legacy `.env` settings remain read-only
 until migrated with `uv run local-flow migrate-config --apply`; true

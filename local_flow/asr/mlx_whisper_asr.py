@@ -103,6 +103,15 @@ class MlxWhisperTranscriber(Transcriber):
         self._transcribe(silence, include_vocabulary=False)
         self._prepared = True
 
+    def prepare_live(self) -> None:
+        # Never trigger a remote repo lookup just because the hotkey listener
+        # was started. Guided Setup resolves verified models to local folders.
+        root = Path(self.model_name)
+        if (root / "config.json").is_file() and any(
+            (root / name).is_file() for name in ("weights.npz", "weights.safetensors")
+        ):
+            self.prepare()
+
     def transcribe(self, pcm: bytes, sample_rate: int) -> str:
         audio = self._np.frombuffer(pcm[: len(pcm) // 2 * 2], dtype=self._np.int16)
         audio = audio.astype(self._np.float32) / 32768.0

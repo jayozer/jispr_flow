@@ -83,7 +83,7 @@ struct PersonalizationSettingsView: View {
                 }
             }
 
-            SectionCard("Correction Aliases", subtitle: "Replace a recurring mishearing with the intended text") {
+            SectionCard("Aliases and Snippets", subtitle: "Replace a spoken phrase with text when dictating.") {
                 HStack(alignment: .top, spacing: 16) {
                     List(selection: $selectedAlias) {
                         ForEach((store.snapshot?.aliases.keys.sorted() ?? []), id: \.self) { key in
@@ -107,8 +107,18 @@ struct PersonalizationSettingsView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         TextField("What JiSpr hears", text: $trigger)
                             .textFieldStyle(.roundedBorder)
-                        TextField("What JiSpr should write", text: $expansion)
+                        TextField("What JiSpr should write", text: $expansion, axis: .vertical)
+                            .lineLimit(2...5)
                             .textFieldStyle(.roundedBorder)
+                        Menu("Insert Variable") {
+                            Button("Date") { expansion += "{date}" }
+                            Button("Time") { expansion += "{time}" }
+                            Button("Clipboard Text") { expansion += "{clipboard}" }
+                        }
+                        if expansion.contains("{clipboard}") {
+                            Label("This snippet inserts your clipboard text when spoken.", systemImage: "doc.on.clipboard")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                         Spacer()
                         HStack {
                             Button("Add") {

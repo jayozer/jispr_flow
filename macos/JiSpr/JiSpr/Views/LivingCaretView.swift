@@ -28,7 +28,13 @@ struct LivingCaretView: View {
                     .foregroundStyle(JiSprTheme.sage)
             }
 
-            if configuration.style == "expanded" {
+            if let draft = presentation.draft {
+                Text(verbatim: draft)
+                    .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.head)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else if configuration.style == "expanded" {
                 Text(presentation.label)
                     .font(.system(size: 11, weight: .medium))
                     .lineLimit(1)

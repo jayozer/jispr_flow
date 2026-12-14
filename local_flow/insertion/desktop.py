@@ -10,6 +10,8 @@ import codecs
 import platform
 import shutil
 import subprocess
+import sys
+import time
 
 from local_flow.errors import ClipboardError, HotkeyBackendMissingError, PasteError
 from local_flow.insertion.base import TextSink
@@ -119,7 +121,19 @@ class ClipboardPasteSink(TextSink):
 
     name = "clipboard-paste"
 
+    def __init__(self, preserve_clipboard: bool = False) -> None:
+        self.preserve_clipboard = preserve_clipboard
+
     def insert(self, text: str) -> None:
+        board = None
+        if self.preserve_clipboard and platform.system() == "Darwin":
+            try:
+                from local_flow.transforms.pasteboard import DarwinPasteboard
+
+                board = DarwinPasteboard()
+                snapshot = board.snapshot()
+            except Exception:
+                board = None
         try:
             copy_to_clipboard(text)
         except ClipboardError as exc:
@@ -130,7 +144,21 @@ class ClipboardPasteSink(TextSink):
 
                 # ANSI V is virtual keycode 9. A fixed keycode avoids
                 # pynput's background-thread keyboard-layout lookup.
+                if board is not None:
+                    try:
+                        copied = board.change_count()
+                    except Exception:
+                        board = None
                 _macos_quartz_key_tap(9, Quartz.kCGEventFlagMaskCommand)
+                if board is not None:
+                    # Give the destination time to consume the paste. Never restore
+                    # after another copy, or retry a paste that already succeeded.
+                    time.sleep(0.12)
+                    try:
+                        if board.change_count() == copied:
+                            board.restore(snapshot)
+                    except Exception:
+                        print("Could not restore the previous clipboard.", file=sys.stderr)
             else:
                 keyboard = _keyboard()
                 controller = keyboard.Controller()
@@ -203,7 +231,7 @@ class ClipboardOnlySink(TextSink):
             copy_to_clipboard(text)
         except ClipboardError as exc:
             raise PasteError(exc.message, hint=exc.hint) from exc
-        print("[local-flow] Text copied to clipboard - paste with Ctrl+V / Cmd+V.")
+        print("[local-flow] Text copied to clipboard - paste manually.", file=sys.stderr)
 
     def press_key(self, key: str) -> None:
-        print(f"[local-flow] Please press {key} yourself (clipboard-only mode).")
+        print(f"[local-flow] Please press {key} yourself.", file=sys.stderr)

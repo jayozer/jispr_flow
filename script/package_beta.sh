@@ -8,8 +8,8 @@ DERIVED_DATA="$BUILD_ROOT/DerivedData"
 APP="$DERIVED_DATA/Build/Products/Release/JiSpr.app"
 STAGING="$BUILD_ROOT/dmg-root"
 DIST="$ROOT_DIR/dist"
-VERSION="${JISPR_VERSION:-0.1.2}"
-BUILD_NUMBER="${JISPR_BUILD_NUMBER:-4}"
+VERSION="${JISPR_VERSION:-0.1.3}"
+BUILD_NUMBER="${JISPR_BUILD_NUMBER:-5}"
 DMG="$DIST/JiSpr-$VERSION-arm64.dmg"
 NOTARY_PROFILE="${JISPR_NOTARY_PROFILE:-}"
 PYTHON_ENTITLEMENTS="$ROOT_DIR/script/resources/python-runtime.entitlements"
@@ -83,6 +83,7 @@ while IFS= read -r -d '' candidate; do
     sign_nested "$candidate"
   fi
 done < <(find "$APP/Contents/Resources/engine" -type f -print0)
+sign_nested "$APP/Contents/MacOS/jispr-apple-speech"
 sign_app
 codesign --verify --deep --strict --verbose=2 "$APP"
 "$APP/Contents/Resources/engine/local-flow" --version

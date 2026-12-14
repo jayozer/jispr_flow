@@ -11,7 +11,33 @@ struct AdvancedSettingsView: View {
                 integerRow("Aggressiveness", key: "vad_aggressiveness")
                 integerRow("Frame length (ms)", key: "vad_frame_ms")
                 integerRow("Silence cutoff (ms)", key: "vad_silence_ms")
+                SettingRow(
+                    "Adaptive pauses",
+                    help: "Adjust the silence cutoff during hands-free dictation.",
+                    source: store.source("vad_adaptive"),
+                    editable: store.isEditable("vad_adaptive")
+                ) {
+                    Toggle("Adaptive pauses", isOn: store.boolBinding("vad_adaptive"))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                }
                 doubleRow("Energy threshold", key: "vad_energy_threshold")
+            }
+
+            if let timing = store.lastTiming {
+                SectionCard("Last Dictation", subtitle: "Timings on this Mac through insertion dispatch") {
+                    if let route = timing.route, !route.isEmpty {
+                        LabeledContent("Writing route", value: route)
+                            .accessibilityElement(children: .combine)
+                    }
+                    HStack(spacing: 18) {
+                        if let queue = timing.queueMS { duration("Queue", queue) }
+                        duration("Recognition", timing.recognitionMS)
+                        duration("Cleanup", timing.polishMS)
+                        duration("Insertion", timing.insertionMS)
+                        duration("Total", timing.totalMS)
+                    }
+                }
             }
 
             SectionCard("Reliability") {
@@ -35,6 +61,14 @@ struct AdvancedSettingsView: View {
                 textRow("Mouse Enter button", key: "mouse_enter_button", placeholder: "Disabled")
                 integerRow("Space hold threshold (ms)", key: "hotkey_space_hold_ms")
             }
+        }
+    }
+
+    private func duration(_ label: String, _ ms: Double) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            Text("\(ms.formatted(.number.precision(.fractionLength(0)))) ms")
+                .font(.headline.monospacedDigit())
         }
     }
 

@@ -22,7 +22,7 @@ ENV_PREFIX = "LOCAL_FLOW_"
 DEFAULT_LMSTUDIO_BASE_URL = "http://localhost:1234/v1"
 VALID_MODES = ("push-to-talk", "hands-free")
 VALID_VAD_BACKENDS = ("energy", "webrtc", "mock")
-VALID_ASR_BACKENDS = ("faster-whisper", "mlx-whisper", "mlx-parakeet", "mock")
+VALID_ASR_BACKENDS = ("faster-whisper", "mlx-whisper", "mlx-parakeet", "apple-dictation", "mock")
 VALID_ASR_PROFILES = ("custom", "fast", "accuracy")
 ASR_PROFILE_MODELS = {
     "fast": "mlx-community/whisper-small.en-mlx",
@@ -30,13 +30,13 @@ ASR_PROFILE_MODELS = {
 }
 VALID_HISTORY_RETENTIONS = ("forever", "24h", "off")
 VALID_STREAMING_MODES = ("off", "sentence", "live-preview")
-VALID_CLEANUP_LEVELS = ("none", "light", "medium", "high")
+VALID_CLEANUP_LEVELS = ("literal", "none", "light", "medium", "high")
 VALID_VAD_PRESETS = ("normal", "whisper")
 VALID_MOUSE_BUTTONS = ("", "middle", "x1", "x2")
 VALID_MOUSE_MODES = ("hold", "toggle")
 VALID_PILL_STYLES = ("compact", "expanded")
 VALID_PILL_POSITIONS = ("bottom", "caret")
-VALID_POLISH_BACKENDS = ("lmstudio", "rules")
+VALID_POLISH_BACKENDS = ("lmstudio", "rules", "auto")
 
 
 def _default_data_dir() -> Path:
@@ -58,14 +58,22 @@ class Config:
     # LM Studio (OpenAI-compatible local server)
     lmstudio_base_url: str = DEFAULT_LMSTUDIO_BASE_URL
     lmstudio_model: str = ""  # empty = auto-pick the first loaded model
+    # Automatic routing always addresses two named local models explicitly.
+    normalizer_model: str = "s1-mini-mlx"
+    rewrite_model: str = "qwen/qwen4-35b-a3b"
     lmstudio_timeout: float = 60.0
-    # lmstudio = rules then local LLM; rules = deterministic cleanup only.
+    live_polish_timeout: float = 0.0
+    translation_target: str = ""
+    preserve_clipboard: bool = False
+    parakeet_boost: bool = False
+    vad_adaptive: bool = False
+    # lmstudio selects one model. auto routes by task. rules uses no LLM.
     polish_backend: str = "lmstudio"
     # Optional user instructions appended to JiSpr's protected polish prompt.
     lmstudio_system_prompt: str = ""
 
     # ASR (local speech-to-text; never LM Studio)
-    asr_backend: str = "faster-whisper"  # faster-whisper | mlx-whisper | mlx-parakeet | mock
+    asr_backend: str = "faster-whisper"  # See VALID_ASR_BACKENDS.
     asr_model: str = "small.en"  # name or path to a local model directory
     asr_device: str = "auto"  # auto | cpu | cuda
     asr_compute_type: str = "int8"
@@ -131,7 +139,7 @@ class Config:
     style: str = "default"
     data_dir: Path = field(default_factory=_default_data_dir)
 
-    # Auto-cleanup level for the polish pass: none (verbatim, no LLM call) |
+    # literal bypasses all text processing. none skips polish but allows commands.
     # light (fillers/grammar only) | medium (today's default) | high
     # (rewrite for concision). See `local_flow.polish.prompting`.
     cleanup_level: str = "medium"
@@ -175,10 +183,8 @@ class Config:
     history_max_entries: int = 5000
     history_retention: str = "forever"  # forever | 24h | off
 
-    # Streaming / low-latency insertion (hands-free mode only; see README
-    # "Streaming"). "sentence" shortens the pause threshold that closes an
-    # utterance so each sentence inserts while the next is still being
-    # spoken; "live-preview" is reserved for a future rough-text preview.
+    # "sentence" closes hands-free segments early. "live-preview" displays
+    # drafts in both capture modes without inserting partial text.
     streaming: str = "off"  # off | sentence | live-preview
     streaming_pause_ms: int = 300
 
@@ -358,6 +364,10 @@ def load_config_snapshot(
 
     field_types: dict[str, type] = {
         "lmstudio_timeout": float,
+        "live_polish_timeout": float,
+        "preserve_clipboard": bool,
+        "parakeet_boost": bool,
+        "vad_adaptive": bool,
         "vad_aggressiveness": int,
         "vad_frame_ms": int,
         "vad_silence_ms": int,
@@ -454,7 +464,13 @@ def load_config_snapshot(
     # Whisper language codes are 2-3 lowercase ASCII letters (ISO 639-1 plus
     # a few 639-3 codes like "yue"/"haw"); "auto" means detect per utterance.
     lang = config.asr_language
-    if lang != "auto" and not (
+    if config.asr_backend == "apple-dictation" and lang == "auto":
+        raise ConfigError("Choose a specific language for Apple Dictation.")
+    apple_region = (
+        config.asr_backend == "apple-dictation" and len(lang) in (5, 6)
+        and lang[-3] == "-" and lang[:-3].isalpha() and lang[-2:].isalpha() and lang.isascii()
+    )
+    if not apple_region and lang != "auto" and not (
         2 <= len(lang) <= 3 and lang.isascii() and lang.isalpha() and lang.islower()
     ):
         raise ConfigError(
@@ -475,6 +491,13 @@ def load_config_snapshot(
             hint=f"Valid values: {', '.join(VALID_STREAMING_MODES)}.",
         )
 
+    if not 0 <= config.live_polish_timeout <= 120:
+        raise ConfigError("Use 0 to 120 seconds for live_polish_timeout.")
+    if len(config.translation_target) > 64 or any(
+        not (ch.isalpha() or ch in " -()") for ch in config.translation_target
+    ):
+        raise ConfigError("Enter a language name or code for translation_target.")
+
     if config.cleanup_level not in VALID_CLEANUP_LEVELS:
         raise ConfigError(
             f"Invalid cleanup_level: {config.cleanup_level!r}",
@@ -486,6 +509,18 @@ def load_config_snapshot(
             f"Invalid polish_backend: {config.polish_backend!r}",
             hint=f"Valid values: {', '.join(VALID_POLISH_BACKENDS)}.",
         )
+
+    if config.polish_backend == "auto":
+        from local_flow.polish.s1_mini import is_s1_mini
+
+        for field_name in ("normalizer_model", "rewrite_model"):
+            model = getattr(config, field_name)
+            if not model.strip() or model != model.strip() or not model.isprintable():
+                raise ConfigError(f"Enter an explicit LM Studio model ID for {field_name}.")
+        if is_s1_mini(config.rewrite_model):
+            raise ConfigError("Choose a general-purpose rewrite_model. S1-mini only cleans text.")
+        if config.rewrite_model.casefold() == config.normalizer_model.casefold():
+            raise ConfigError("Choose different models for automatic routing or use lmstudio.")
 
     if config.vad_preset not in VALID_VAD_PRESETS:
         raise ConfigError(

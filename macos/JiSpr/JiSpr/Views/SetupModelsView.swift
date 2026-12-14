@@ -12,6 +12,11 @@ struct SetupModelsView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button("Compare on My Voice…") {
+                    model.comparison.open(models: model.comparableModels)
+                }
+                .disabled(!model.isOnline || model.isApplying || model.hasActiveDownload
+                    || model.comparison.stage != .idle)
                 Button { model.refreshCatalog() } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
@@ -64,6 +69,12 @@ struct SetupModelsView: View {
             Text("Downloads do not change your active model. Apply saves the choices above.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+        }
+        .sheet(isPresented: Binding(
+            get: { model.comparison.isOpen },
+            set: { if !$0 { model.comparison.reset(close: true) } }
+        )) {
+            VoiceComparisonView(setup: model)
         }
     }
 
@@ -164,17 +175,30 @@ struct SetupModelsView: View {
                 )) {
                     Text("Local rules — ready without another app").tag("rules")
                     Text("LM Studio — use my local writing model").tag("lmstudio")
+                    if model.supportsAutomaticPolish {
+                        Text("Automatic — choose a local model for each task").tag("auto")
+                    }
                 }
                 .labelsHidden()
                 .disabled(model.isApplying)
-                Text(model.polishBackend == "rules"
-                    ? "A simple local starting point. You can add AI writing polish later."
-                    : "Keep LM Studio running with a loaded model and its local server enabled.")
+                Text(polishHelp)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .padding(8)
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var polishHelp: String {
+        switch model.polishBackend {
+        case "rules":
+            "A simple local starting point. You can add AI writing polish later."
+        case "auto":
+            "Start the LM Studio server. JiSpr uses S1-mini for everyday English and Qwen4 for rewrites by default. Check both model IDs in Settings → Models."
+        default:
+            "Keep LM Studio running with a loaded model and its local server enabled."
         }
     }
 

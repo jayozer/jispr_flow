@@ -7,7 +7,18 @@ the pipeline, or product surface around it. Nothing here may compromise the
 core constraint: **everything runs locally; audio and text never leave the
 machine.**
 
-**Status (2026-07-09):** the Wispr-Pro parity build (epics E1–E15, tracked
+**December 2026 update.** The native app now has per-app writing modes, local
+model comparison, live Fn previews, optional adaptive pauses, guarded recovery
+and timing through insertion. The engine adds direct Parakeet PCM input,
+opt-in boosting, an experimental Ultra catalog entry, installed Apple Dictation
+languages, literal mode and local translation. See the [usage guide](README.md#tune-dictation-on-this-mac).
+
+**Validation still needed.** Test on real microphones in quiet and noisy rooms.
+Measure median and 95th-percentile release-to-dispatch time, word errors and
+exact names on the same recordings. Check insertion and recall across native
+and browser text fields before changing defaults.
+
+**July 2026 baseline.** the Wispr-Pro parity build (epics E1–E15, tracked
 in [TODO.md](TODO.md)) shipped a large slice of this roadmap, plus several
 features it never listed — those are checked off below with the shape they
 actually shipped in, and the extras are added as checked entries marked
@@ -159,8 +170,8 @@ conveniences and must never dilute the LM Studio experience.
       dictionary additions; snippet/style CRUD is still hand-edited JSON.)*
 - [ ] 🟢 **Import/export** — single-file backup/restore of dictionary,
       snippets, and styles.
-- [ ] 🟡 **Dynamic snippet variables** — `{date}`, `{clipboard}`, cursor
-      placement markers in expansions.
+- [x] ✅ **Dynamic snippet variables** — `{date}`, `{time}` and `{clipboard}`.
+- [ ] 🟡 **Cursor placement markers** in snippet expansions.
 - [ ] 🟡 **espanso interop** — import triggers from an existing espanso
       config.
 - [ ] 🔵 **Git-friendly sync** — data dir designed for syncing across
@@ -168,16 +179,12 @@ conveniences and must never dilute the LM Studio experience.
 
 ## 6. Insertion (TextSink adapters)
 
-- [ ] 🟢 **Clipboard preservation** — save and restore the user's clipboard
-      around a paste insertion. *(Partly shipped: transforms save/restore
-      the clipboard, including non-text content via NSPasteboard; the
-      dictation paste sink still overwrites it.)*
-- [ ] 🟢 **Undo last insertion** — hotkey or `local-flow undo` that removes
-      the last inserted text (send the right number of backspaces or
-      platform undo). *(Related but different: `history --reinsert-raw N`
-      undoes a bad AI edit by re-inserting the raw transcript.)*
+- [x] ✅ **Clipboard preservation** — optional macOS pasteboard restore with
+      a change-count check to keep newer copies.
+- [x] ✅ **Undo last insertion** — verified macOS range replacement, raw
+      transcript restore and explicit paste or copy from Last Dictation.
 - [ ] 🟡 **macOS AX API sink** — insert via Accessibility APIs directly at
-      the cursor, no clipboard involved. (AX is currently used read-only
+      the cursor, no clipboard involved. (AX is currently used for verified recall and
       for field context, E10.)
 - [ ] 🟡 **Wayland sinks** — `wtype` / `ydotool` adapters so Linux Wayland
       gets real insertion instead of clipboard-only. (The clipboard-only

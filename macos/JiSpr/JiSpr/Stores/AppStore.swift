@@ -19,6 +19,8 @@ final class AppStore {
         case save(Set<String>)
         case refreshModels
         case mutation
+        case profile
+        case recover
     }
 
     private let engine = EngineProcessService()
@@ -40,13 +42,33 @@ final class AppStore {
     private(set) var state: DictationState = .offline {
         didSet { refreshFloatingPill(); updateSetupEngine() }
     }
+    @ObservationIgnored private var updatingStatus = false
     private(set) var stateDetail = "Starting local engine…" {
-        didSet { refreshFloatingPill(); updateSetupEngine() }
+        didSet {
+            if !updatingStatus {
+                refreshFloatingPill()
+                updateSetupEngine()
+            }
+        }
     }
     private(set) var audioLevel = 0.0 {
         didSet { refreshFloatingPill(); updateSetupEngine() }
     }
     private(set) var isHostOnline = false
+    private(set) var hasLastDictation = false
+    private(set) var lastActionMessage: String?
+    private(set) var lastTiming: DictationTiming?
+    private(set) var profileRevision = 0
+    private(set) var profileError: String?
+    private var resumeAfterComparison = false
+
+    var isSavingProfile: Bool {
+        pendingActions.values.contains { if case .profile = $0 { true } else { false } }
+    }
+    var canRecoverLast: Bool {
+        hasLastDictation && isHostOnline && !state.isBusy && !setup.comparison.isOpen
+            && !pendingActions.values.contains { if case .recover = $0 { true } else { false } }
+    }
     private(set) var dictationEnabled = false {
         didSet { updateSetupEngine() }
     }
@@ -73,6 +95,13 @@ final class AppStore {
     var needsPermissionAttention: Bool {
         state == .warning && stateDetail.localizedCaseInsensitiveContains("permission")
     }
+    private var awaitingFnAccess: Bool {
+        FnHotkeyFeedback.awaitingAccess(
+            state: state, detail: stateDetail,
+            mode: snapshot?.settings["mode"]?.value.stringValue,
+            hotkey: snapshot?.settings["hotkey"]?.value.stringValue
+        )
+    }
     var hasUnsavedChanges: Bool { !dirtyFields.isEmpty }
     var shouldPresentGuidedSetup: Bool {
         !UserDefaults.standard.bool(forKey: "hasCompletedGuidedSetup")
@@ -92,6 +121,9 @@ final class AppStore {
         let activeModel = setup.catalog?.models.first {
             $0.backend == stringValue("asr_backend")
                 && ($0.repoID == stringValue("asr_model") || $0.localPath == stringValue("asr_model"))
+        }
+        if stringValue("asr_backend") == "apple-dictation" {
+            values.removeAll { $0 == "auto" }
         }
         return values.filter { activeModel?.languages.contains($0) ?? true }
             .reduce(into: []) { result, value in
@@ -196,6 +228,12 @@ final class AppStore {
     }
 
     private func configureSetup() {
+        setup.comparison.onClose = { [weak self] in
+            guard let self, self.resumeAfterComparison else { return }
+            self.resumeAfterComparison = false
+            guard !self.isQuitting, self.isHostOnline, !self.dictationEnabled else { return }
+            self.toggleDictation()
+        }
         setup.onRequestPermission = { [weak self] permission in
             switch permission {
             case .accessibility: self?.requestAccessibilityPermission()
@@ -207,7 +245,7 @@ final class AppStore {
             switch permission {
             case .accessibility: self?.openAccessibilitySettings()
             case .inputMonitoring: self?.openInputMonitoringSettings()
-            case .microphone: self?.openPrivacySettings(anchor: "Privacy_Microphone")
+            case .microphone: self?.openMicrophoneSettings()
             }
         }
         setup.onStartPractice = { [weak self] in
@@ -260,9 +298,9 @@ final class AppStore {
             accessibility: accessibilityGranted, inputMonitoring: inputMonitoringGranted,
             microphone: microphoneGranted
         )
-        if engineIsBundled, accessibilityGranted, inputMonitoringGranted,
-           bannerMessage?.contains("Fn hotkey is paused") == true {
-            bannerMessage = "Permissions granted—restart the JiSpr engine to enable Fn."
+        if engineIsBundled, awaitingFnAccess,
+           bannerMessage?.hasPrefix("Fn hotkey is paused.") == true {
+            bannerMessage = fnPermissionBannerMessage()
         }
     }
 
@@ -291,6 +329,10 @@ final class AppStore {
 
     func openInputMonitoringSettings() {
         openPrivacySettings(anchor: "Privacy_ListenEvent")
+    }
+
+    func openMicrophoneSettings() {
+        openPrivacySettings(anchor: "Privacy_Microphone")
     }
 
     func setDraft(_ value: JSONValue, for key: String) {
@@ -380,6 +422,30 @@ final class AppStore {
         mutate("alias_remove", payload: ["trigger": trigger])
     }
 
+    func clearProfileError() { profileError = nil }
+
+    func saveProfile(_ profile: AppProfile) {
+        changeProfile("app_profile_save", payload: profile.payload)
+    }
+
+    func removeProfile(_ profile: AppProfile) {
+        changeProfile("app_profile_remove", payload: ["app_id": profile.appID])
+    }
+
+    private func changeProfile(_ command: String, payload: [String: Any]) {
+        guard isHostOnline, !isSavingProfile else { return }
+        profileError = nil
+        let id = engine.send(command: command, payload: payload)
+        pendingActions[id] = .profile
+    }
+
+    func performLastDictationAction(_ action: LastDictationAction) {
+        guard canRecoverLast else { return }
+        lastActionMessage = nil
+        let id = engine.send(command: action.rawValue)
+        pendingActions[id] = .recover
+    }
+
     func stringValue(_ key: String) -> String {
         drafts[key]?.stringValue ?? snapshot?.settings[key]?.value.stringValue ?? ""
     }
@@ -460,25 +526,46 @@ final class AppStore {
         case "snapshot":
             if let snapshot = message.snapshot { apply(snapshot) }
         case "dictation":
+            hasLastDictation = message.dictation != nil
+            lastActionMessage = nil
             teachMeOnce.receiveDictation(message.dictation)
             if let record = message.dictation,
                record.appID == Bundle.main.bundleIdentifier {
                 setup.receivePracticeDictation(id: record.id, text: record.text, appID: record.appID)
             }
+        case "timing":
+            lastTiming = message.timing
+        case "comparison":
+            if let update = message.comparison { setup.comparison.receive(update) }
         case "model_download":
             if let download = message.download { setup.receiveDownload(download) }
         case "runtime":
             if message.running == false {
+                if (setup.comparison.isOpen || setup.comparison.stage == .resetting)
+                    && dictationEnabled { resumeAfterComparison = true }
                 dictationEnabled = false
                 state = .offline
-                stateDetail = "Dictation paused while applying speech model settings."
+                stateDetail = setup.comparison.isOpen
+                    ? "Dictation paused for model comparison."
+                    : "Dictation paused while applying speech model settings."
             }
         case "state":
             if let rawState = message.state {
-                state = DictationState(hostValue: rawState)
+                let incoming = DictationState(hostValue: rawState)
+                if incoming == .idle && awaitingFnAccess { return }
+                if incoming == .held || incoming == .copied {
+                    hasLastDictation = true
+                    lastActionMessage = nil
+                }
+                if incoming == .processing { setup.markProcessing(elapsedMS: message.release_elapsed_ms) }
+                // A preview is displayed verbatim. Set its state and detail together
+                // so a previous status never flashes as a caption or vice versa.
+                updatingStatus = true
                 stateDetail = message.detail?.isEmpty == false
                     ? message.detail!
-                    : state.fallbackDetail
+                    : (incoming == .preview ? "" : incoming.fallbackDetail)
+                updatingStatus = false
+                state = incoming
                 if pendingRestart, !state.isBusy {
                     pendingRestart = false
                     let id = engine.send(command: "reload", payload: ["start": true])
@@ -497,6 +584,10 @@ final class AppStore {
             bannerMessage = text
             if let id = message.id, let action = pendingActions[id] {
                 switch action {
+                case .profile:
+                    profileError = text
+                case .recover:
+                    lastActionMessage = text
                 case .start, .reload:
                     dictationEnabled = false
                     state = .error
@@ -536,7 +627,9 @@ final class AppStore {
         }
         switch action {
         case .start:
+            guard !awaitingFnAccess else { return }
             dictationEnabled = true
+            guard !state.isBusy else { return }
             state = .idle
             stateDetail = "Ready for your hotkey"
         case .stop:
@@ -551,6 +644,7 @@ final class AppStore {
                 stateDetail = "Dictation paused"
             }
         case .reload:
+            guard !awaitingFnAccess else { return }
             if message.result?["stopped"]?.boolValue == false {
                 dictationEnabled = message.result?["running"]?.boolValue ?? true
                 state = .warning
@@ -562,6 +656,10 @@ final class AppStore {
             }
         case let .save(fields):
             dirtyFields.subtract(fields)
+            if fields.contains("polish_backend"),
+               let backend = snapshot?.settings["polish_backend"]?.value.stringValue {
+                setup.savedPolishBackend(backend)
+            }
             let requiresRestart = message.result?["requires_restart"]?.boolValue ?? false
             if requiresRestart, state.isBusy {
                 pendingRestart = true
@@ -578,6 +676,12 @@ final class AppStore {
                 loadedModels = values.compactMap(\.stringValue)
             }
             modelStatus = message.result?["status"]?.stringValue ?? "Model check complete"
+        case .profile:
+            profileRevision += 1
+            bannerMessage = "App modes updated"
+        case .recover:
+            lastActionMessage = message.result?["message"]?.stringValue
+            bannerMessage = lastActionMessage
         case .mutation:
             bannerMessage = nil
         }
@@ -585,10 +689,12 @@ final class AppStore {
 
     private func apply(_ snapshot: HostSnapshot) {
         self.snapshot = snapshot
+        setup.updatePolishOptions(snapshot.options["polish_backend"] ?? [])
         setup.updateHotkey(snapshot.settings["hotkey"]?.value.stringValue ?? "fn")
         setup.updateCaptureMode(snapshot.settings["mode"]?.value.stringValue ?? "push-to-talk")
         teachMeOnce.updateRules(snapshot.corrections, error: snapshot.correctionsError)
-        teachMeOnce.setVerbatim(snapshot.settings["cleanup_level"]?.value.stringValue == "none")
+        let level = snapshot.settings["cleanup_level"]?.value.stringValue
+        teachMeOnce.setVerbatim(level == "none" || level == "literal")
         for (key, setting) in snapshot.settings where !dirtyFields.contains(key) {
             drafts[key] = setting.value
         }
@@ -601,6 +707,7 @@ final class AppStore {
             // hotkey is live. Its start reply may already have changed the
             // warning state to idle while leaving the permission banner behind.
             refreshPermissions()
+            if awaitingFnAccess { dictationEnabled = true }
             let feedback = FnHotkeyFeedback.listenerActivated(
                 state: state, detail: stateDetail, banner: bannerMessage
             )
@@ -610,12 +717,15 @@ final class AppStore {
             return
         }
         if diagnostic.contains("Could not create the macOS event tap") {
+            dictationEnabled = false
             state = .warning
-            stateDetail = "Fn hotkey needs permission"
+            stateDetail = FnHotkeyFeedback.permissionDetail
             bannerMessage = fnPermissionBannerMessage()
             refreshPermissions()
             return
         }
+        // The engine prints a second, terminal-specific hint after the error.
+        if awaitingFnAccess && FnHotkeyFeedback.isPermissionHint(diagnostic) { return }
         bannerMessage = diagnostic
     }
 
@@ -625,11 +735,18 @@ final class AppStore {
                 + "outside JiSpr.app, so macOS grants to JiSpr do not reach it — "
                 + "use the installed /Applications/JiSpr.app for a working Fn hotkey."
         }
-        return "Fn hotkey is paused. Open General → Permissions, grant JiSpr "
-            + "Accessibility and Input Monitoring, then restart the engine."
+        if accessibilityGranted && inputMonitoringGranted {
+            return FnHotkeyFeedback.relaunchBanner
+        }
+        return "Fn hotkey is paused. In General → Permissions, allow JiSpr in Accessibility "
+            + "and Input Monitoring. Quit JiSpr, then reopen it from Applications."
     }
 
     private func engineTerminated(status: Int32) {
+        hasLastDictation = false
+        lastActionMessage = nil
+        lastTiming = nil
+        resumeAfterComparison = false
         setup.endSession()
         teachMeOnce.endSession()
         isHostOnline = false

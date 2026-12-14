@@ -4,7 +4,38 @@ import XCTest
 final class FnHotkeyFeedbackTests: XCTestCase {
     private let pausedBanner = "Fn hotkey is paused. Open General → Permissions, grant JiSpr "
         + "Accessibility and Input Monitoring, then restart the engine."
-    private let grantedBanner = "Permissions granted—restart the JiSpr engine to enable Fn."
+    private let grantedBanner = FnHotkeyFeedback.relaunchBanner
+
+    func testStartAndIdleRepliesCannotResolveAFailedFnListener() {
+        func blocked(
+            _ state: DictationState, _ detail: String,
+            mode: String? = "push-to-talk", hotkey: String? = "fn"
+        ) -> Bool {
+            FnHotkeyFeedback.awaitingAccess(
+                state: state, detail: detail, mode: mode, hotkey: hotkey
+            )
+        }
+        let detail = FnHotkeyFeedback.permissionDetail
+        XCTAssertTrue(blocked(.warning, detail))
+        XCTAssertTrue(blocked(.warning, detail, mode: nil, hotkey: nil))
+        XCTAssertTrue(blocked(.warning, detail, hotkey: "Fn"))
+        XCTAssertFalse(blocked(.warning, detail, hotkey: "space"))
+        XCTAssertFalse(blocked(.warning, detail, mode: "hands-free"))
+        XCTAssertFalse(blocked(.warning, "Microphone needs permission"))
+        let ready = FnHotkeyFeedback.listenerActivated(
+            state: .warning, detail: detail, banner: grantedBanner
+        )
+        XCTAssertFalse(blocked(ready.state, ready.detail))
+        XCTAssertNil(ready.banner)
+    }
+
+    func testOnlyTheDuplicateCommandLineHintIsSuppressed() {
+        XCTAssertTrue(FnHotkeyFeedback.isPermissionHint(
+            "hint : Grant Accessibility AND Input Monitoring permission to JiSpr (or the terminal running local-flow)"
+        ))
+        XCTAssertFalse(FnHotkeyFeedback.isPermissionHint("hint : Start LM Studio."))
+        XCTAssertFalse(FnHotkeyFeedback.isPermissionHint("Fn hotkey listener active."))
+    }
 
     func testStartReplyMaySetIdleBeforeTheStalePermissionBannerClears() {
         for banner in [pausedBanner, grantedBanner] {

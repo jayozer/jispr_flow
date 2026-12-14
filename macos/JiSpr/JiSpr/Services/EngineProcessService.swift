@@ -104,6 +104,9 @@ final class EngineProcessService: @unchecked Sendable {
         // __pycache__/*.pyc there adds unsealed files and fails strict
         // code-sign verification after the first run.
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        if let helper = Bundle.main.url(forAuxiliaryExecutable: "jispr-apple-speech") {
+            environment["JISPR_APPLE_SPEECH_HELPER"] = helper.path
+        }
         let standardPaths = [
             "/opt/homebrew/bin",
             "/usr/local/bin",

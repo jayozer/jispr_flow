@@ -41,6 +41,8 @@ struct FloatingPillPresentation: Equatable {
         case recording
         case processing
         case inserted
+        case copied
+        case held
         case warning
         case error
         case offline
@@ -52,12 +54,21 @@ struct FloatingPillPresentation: Equatable {
     let width: CGFloat
     let height: CGFloat
     let showsMeter: Bool
+    let draft: String?
 
     init(configuration: FloatingPillConfiguration) {
         let expanded = configuration.style == "expanded"
         let displayKey = configuration.hotkey.lowercased() == "fn"
             ? "Fn"
             : configuration.hotkey.uppercased()
+
+        // Only a preview event carries provisional text. Never display the
+        // final transcript or an error message in the caption.
+        let suffix = configuration.state == .preview
+            ? String(configuration.detail.suffix(140)).split(whereSeparator: \.isWhitespace)
+                .joined(separator: " ")
+            : ""
+        draft = suffix.isEmpty ? nil : suffix
 
         switch configuration.state {
         case .idle:
@@ -66,8 +77,8 @@ struct FloatingPillPresentation: Equatable {
             detail = "Ready for dictation"
         case .recording, .preview:
             kind = .recording
-            label = "Listening"
-            detail = "Release \(displayKey) when you are done"
+            label = draft == nil ? "Listening" : "Live preview"
+            detail = draft ?? "Release \(displayKey) when you are done"
         case .processing:
             kind = .processing
             label = "Transcribing…"
@@ -76,6 +87,14 @@ struct FloatingPillPresentation: Equatable {
             kind = .inserted
             label = "Inserted"
             detail = "Text added to the focused app"
+        case .copied:
+            kind = .copied
+            label = "Copied · ⌘V to paste"
+            detail = "Press Command-V in the field you want to use"
+        case .held:
+            kind = .held
+            label = "Held · Choose Paste Last in JiSpr"
+            detail = "Your text is ready in the JiSpr menu"
         case .warning:
             kind = .warning
             label = configuration.detail.isEmpty ? "Needs attention" : configuration.detail
@@ -91,7 +110,10 @@ struct FloatingPillPresentation: Equatable {
         }
 
         showsMeter = configuration.state == .recording || configuration.state == .preview
-        if configuration.showsLivingCaret {
+        if draft != nil {
+            width = expanded ? 360 : 298
+            height = configuration.showsLivingCaret || !expanded ? 36 : 66
+        } else if configuration.showsLivingCaret {
             width = expanded ? 160 : 72
             height = expanded ? 32 : 28
         } else if expanded {
@@ -102,7 +124,7 @@ struct FloatingPillPresentation: Equatable {
             case .idle:
                 width = 76
                 height = 10
-            case .warning, .error:
+            case .warning, .error, .held, .copied:
                 width = 280
                 height = 40
             default:
@@ -190,9 +212,7 @@ final class FloatingPillController {
         if let displayed, displayed.position != configuration.position { return .apply }
         if configuration.state == .idle,
            let displayed,
-           displayed.state == .inserted
-                || displayed.state == .warning
-                || displayed.state == .error {
+           [.inserted, .copied, .held, .warning, .error].contains(displayed.state) {
             return idlePending ? .coalesceIdle : .delayIdle
         }
         return .apply
@@ -219,7 +239,9 @@ final class FloatingPillController {
             transitionRevision += 1
             let revision = transitionRevision
             pendingIdleConfiguration = configuration
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
+            let delay = displayedConfiguration?.state == .held
+                || displayedConfiguration?.state == .copied ? 2.5 : 0.9
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self, self.transitionRevision == revision else { return }
                 guard let pending = self.pendingIdleConfiguration else { return }
                 self.pendingIdleConfiguration = nil
@@ -375,7 +397,12 @@ struct FloatingPillView: View {
     private var compactPill: some View {
         HStack(spacing: 9) {
             statusSymbol
-            if presentation.showsMeter {
+            if let draft = presentation.draft {
+                Text(verbatim: draft)
+                    .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.head)
+            } else if presentation.showsMeter {
                 levelMeter(maximumHeight: 18)
             } else {
                 Text(presentation.label)
@@ -401,13 +428,14 @@ struct FloatingPillView: View {
                     .font(.system(size: 14, weight: .semibold))
                     .lineLimit(1)
                 Text(presentation.detail)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.66))
+                    .font(.system(size: presentation.draft == nil ? 11 : 13))
+                    .truncationMode(presentation.draft == nil ? .tail : .head)
+                    .foregroundStyle(.white.opacity(presentation.draft == nil ? 0.66 : 0.95))
                     .lineLimit(1)
             }
 
             Spacer(minLength: 8)
-            if presentation.showsMeter {
+            if presentation.showsMeter && presentation.draft == nil {
                 levelMeter(maximumHeight: 28)
             }
         }
@@ -437,6 +465,9 @@ struct FloatingPillView: View {
         case .inserted:
             Image(systemName: "checkmark.circle.fill")
                 .foregroundStyle(JiSprTheme.sage)
+        case .held, .copied:
+            Image(systemName: configuration.state.symbol)
+                .foregroundStyle(JiSprTheme.orange)
         case .warning:
             Image(systemName: "waveform.badge.exclamationmark")
                 .foregroundStyle(JiSprTheme.orange)

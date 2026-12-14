@@ -9,7 +9,7 @@ struct GeneralSettingsView: View {
 
             SectionCard(
                 "Permissions",
-                subtitle: "Required for the Fn hotkey and inserting text into other apps"
+                subtitle: "Allow JiSpr to record, detect the Fn key and insert text."
             ) {
                 PermissionRow(
                     title: "Accessibility",
@@ -25,6 +25,14 @@ struct GeneralSettingsView: View {
                     granted: store.inputMonitoringGranted,
                     request: store.requestInputMonitoringPermission,
                     openSettings: store.openInputMonitoringSettings
+                )
+                Divider()
+                PermissionRow(
+                    title: "Microphone",
+                    detail: "Lets JiSpr hear your dictation. If access was denied, use Open Settings.",
+                    granted: store.microphoneGranted,
+                    request: store.requestMicrophonePermission,
+                    openSettings: store.openMicrophoneSettings
                 )
             }
 

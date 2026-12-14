@@ -9,7 +9,7 @@ Store or TestFlight.
 `script/package_beta.sh` builds the SwiftUI Release app, stages a relocatable
 Python runtime plus the installed local-flow dependencies under
 `JiSpr.app/Contents/Resources/engine`, signs every nested Mach-O before the app,
-and creates `dist/JiSpr-0.1.2-arm64.dmg`.
+and creates `dist/JiSpr-0.1.3-arm64.dmg`.
 
 Speech models are not included in the DMG. The configured ASR backend downloads
 its model on first use and then runs locally. LM Studio remains a separate local
@@ -76,7 +76,7 @@ codesign --verify --deep --strict --verbose=2 \
   build/JiSprRelease/DerivedData/Build/Products/Release/JiSpr.app
 spctl -a -vvv -t execute \
   build/JiSprRelease/DerivedData/Build/Products/Release/JiSpr.app
-xcrun stapler validate dist/JiSpr-0.1.2-arm64.dmg
+xcrun stapler validate dist/JiSpr-0.1.3-arm64.dmg
 ```
 
 Before sharing broadly, install the DMG on a different Apple-Silicon Mac that

@@ -110,7 +110,7 @@ struct StatusHero: View {
                     .lineLimit(2)
             }
             Spacer()
-            if store.state == .recording {
+            if store.state == .recording || store.state == .preview {
                 ProgressView(value: store.audioLevel)
                     .progressViewStyle(.linear)
                     .tint(JiSprTheme.orange)

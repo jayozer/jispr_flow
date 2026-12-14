@@ -522,7 +522,7 @@ def test_hardware_and_optional_dependencies_are_reported_without_importing_model
     missing.close()
 
 
-def test_parakeet_requires_ffmpeg_and_english_model_disallows_auto(tmp_path):
+def test_live_parakeet_does_not_require_ffmpeg_and_english_model_disallows_auto(tmp_path):
     instance = ModelDownloadManager(
         tmp_path,
         system="Darwin",
@@ -531,7 +531,8 @@ def test_parakeet_requires_ffmpeg_and_english_model_disallows_auto(tmp_path):
         which=lambda _name: None,
     )
     rows = {row["id"]: row for row in instance.inventory()}
-    assert "FFmpeg" in rows["parakeet-v3"]["unavailable_reason"]
+    assert rows["parakeet-v3"]["available"]
+    assert rows["parakeet-ultra"]["available"]
     assert rows["whisper-small-en-mlx"]["languages"] == ["en"]
     assert "auto" in rows["whisper-small-mlx"]["languages"]
     instance.close()

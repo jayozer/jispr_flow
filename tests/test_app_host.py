@@ -240,3 +240,35 @@ def test_reporter_emits_state_and_clamped_audio_level():
         {"v": 1, "event": "state", "state": "recording", "detail": "Listening"},
         {"v": 1, "event": "audio_level", "level": 1.0},
     ]
+
+
+def test_host_appearance_changes_do_not_rebuild_speech_and_profiles_apply_live(tmp_path):
+    output = io.StringIO()
+    profile = {
+        "app_id": "com.example.Editor", "style": "", "cleanup_level": "literal",
+        "vocabulary": ["SwiftUI", "JiSpr Flow"],
+    }
+    commands = [
+        _request("pill", "save_settings", {"changes": {"pill_position": "caret"}}),
+        _request("profile", "app_profile_save", profile),
+        _request("remove", "app_profile_remove", {"app_id": profile["app_id"]}),
+        _request("writing", "save_settings", {"changes": {"live_polish_timeout": 0.35}}),
+        _request("quit", "shutdown"),
+    ]
+    host = AppHost(
+        input_stream=io.StringIO("\n".join(commands)),
+        output_stream=output,
+        controller=_controller(tmp_path),
+        session_factory=FakeSession,
+    )
+    assert host.run() == 0
+    messages = _messages(output)
+    assert not [msg for msg in messages if msg["event"] == "error"]
+    replies = {msg["id"]: msg["result"] for msg in messages if msg["event"] == "reply"}
+    assert replies["pill"]["requires_restart"] is False
+    assert replies["writing"]["requires_restart"] is True
+    snapshots = [msg["snapshot"] for msg in messages if msg["event"] == "snapshot"]
+    assert any(s["app_profiles"] == [profile] for s in snapshots)
+    assert snapshots[-1]["app_profiles"] == []
+    assert "apple-dictation" in snapshots[-1]["options"]["asr_backend"]
+    assert "literal" in snapshots[-1]["options"]["cleanup_level"]

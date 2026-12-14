@@ -14,15 +14,15 @@ These rules run locally with no model involved:
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from functools import lru_cache
 
 FILLER_WORDS: frozenset[str] = frozenset(
     {"um", "umm", "uh", "uhh", "uhm", "er", "erm", "ah", "hmm", "mhm"}
 )
 
-# When one of these phrases appears as (or at the start of) a comma/period
-# separated segment, the *previous* segment is discarded: the speaker is
-# correcting themselves and the words after the marker replace it.
+# Explicit deletions remove the last clause. Conversational corrections
+# normally replace just one value, e.g. "send $42, I mean $48".
 BACKTRACK_MARKERS: tuple[str, ...] = (
     "scratch that",
     "strike that",
@@ -30,6 +30,20 @@ BACKTRACK_MARKERS: tuple[str, ...] = (
     "wait no",
     "actually no",
     "i mean",
+    "sorry",
+)
+
+_DAY = re.compile(r"(?:mon|tues|wednes|thurs|fri|satur|sun)day", re.I)
+_MONTH = re.compile(
+    r"january|february|march|april|may|june|july|august|september|october|november|december",
+    re.I,
+)
+_NUMBER = re.compile(r"([$£€¥₹]?)[+-]?\d+(?:[.,:]\d+)*(%?)")
+_RECIPIENT = re.compile(r"\b(?:call|email|text|ask|to|with|from)$", re.I)
+_INLINE_CORRECTION = re.compile(
+    r"(?<!\S)(\S+) (?:i mean|no wait|wait no|actually no|sorry) "
+    r"(?:make that )?(\S+?)(?=[,.;!?]?(?:\s|$))",
+    re.I,
 )
 
 _KEY_COMMANDS: dict[str, str] = {
@@ -42,9 +56,11 @@ _KEY_COMMANDS: dict[str, str] = {
 
 def normalize_whitespace(text: str) -> str:
     text = re.sub(r"[ \t]+", " ", text)
-    text = re.sub(r" +([,.;!?])", r"\1", text)
-    text = re.sub(r"([,.;!?])(?:\s*\1)+", r"\1", text)  # collapse ",," / ".."
-    text = re.sub(r"^\s*[,.;]+\s*", "", text)
+    # A dot followed by another character can be a path, dotfile or
+    # decimal. Only strip isolated punctuation and collapse prose marks.
+    text = re.sub(r" +([,.;!?])(?=\s|$)", r"\1", text)
+    text = re.sub(r"([,;!?])(?:\s*\1)+(?=\s|$)", r"\1", text)
+    text = re.sub(r"^\s*[,.;]+(?=\s|$)\s*", "", text)
     text = re.sub(r" *\n *", "\n", text)
     return text.strip()
 
@@ -54,30 +70,56 @@ def remove_fillers(text: str, fillers: Iterable[str] = FILLER_WORDS) -> str:
     pattern = "|".join(sorted((re.escape(f) for f in fillers), key=len, reverse=True))
     if not pattern:
         return text
-    text = re.sub(rf"(?i)(?<![\w'-])(?:{pattern})(?![\w'-])[,.]?", "", text)
+    text = re.sub(
+        rf"(?i)(?<![\w'./\\@=-])(?:{pattern})(?![\w'/\\@=-]|\.\w)[,.]?", "", text
+    )
     return normalize_whitespace(text)
 
 
+def _replace_tail(previous: str, correction: str) -> str | None:
+    """Replace one unambiguous value, preserving the surrounding request."""
+    correction = re.sub(r"(?i)^make that\s+", "", correction)
+    prefix, space, old = previous.rstrip().rpartition(" ")
+    new, _, rest = correction.partition(" ")
+    if not old or not new:
+        return None
+    # A speaker may restart mid-sentence: "the notes go to John,
+    # scratch that, go to Sarah". Keep the subject when at least
+    # two words repeat and only the final word changes.
+    lead, _, replacement = correction.rpartition(" ")
+    if len(lead.split()) >= 2 and prefix.casefold().endswith(" " + lead.casefold()):
+        return prefix + space + replacement
+    old_number, new_number = _NUMBER.fullmatch(old), _NUMBER.fullmatch(new)
+    if old_number and new_number:
+        if not (new_number[1] or new_number[2]):
+            correction = old_number[1] + new + old_number[2] + (" " + rest if rest else "")
+    elif not (
+        any(p.fullmatch(old) and p.fullmatch(new) for p in (_DAY, _MONTH))
+        or (
+            not rest
+            and _RECIPIENT.search(prefix)
+            and all(
+                value.istitle() and len(value) > 1
+                and not (_DAY.fullmatch(value) or _MONTH.fullmatch(value))
+                for value in (old, new)
+            )
+        )
+    ):
+        return None
+    return prefix + space + correction
+
+
 def apply_backtracking(text: str, markers: Iterable[str] = BACKTRACK_MARKERS) -> str:
-    """Apply self-corrections: drop the segment before a backtrack marker.
-
-    Segments are delimited by commas and sentence punctuation. In
-    ``"email John, scratch that, email Sarah"`` the marker segment
-    ``scratch that`` removes ``email John`` and itself, leaving
-    ``email Sarah``. Words after the marker inside the same segment are kept
-    (``"..., no wait email Sarah"``).
-    """
+    """Honor explicit deletions and keep ambiguous corrections for review."""
     marker_list = sorted(markers, key=len, reverse=True)
-    parts = re.split(r"([,.;!?])", text)
-    # parts alternates [segment, delimiter, segment, ...]; pair them up.
-    segments: list[tuple[str, str]] = []
-    for i in range(0, len(parts), 2):
-        seg = parts[i]
-        delim = parts[i + 1] if i + 1 < len(parts) else ""
-        segments.append((seg, delim))
-
+    # Only punctuation at a word boundary can delimit a clause. A decimal
+    # point or thousands separator belongs to the value being corrected.
+    parts = re.split(r"([,.;!?](?=\s|$))", text) + [""]
     result: list[tuple[str, str]] = []
-    for seg, delim in segments:
+    i = 0
+    while i < len(parts):
+        seg, delim = parts[i:i + 2]
+        i += 2
         stripped = seg.strip()
         lowered = stripped.lower()
         matched = next(
@@ -88,9 +130,30 @@ def apply_backtracking(text: str, markers: Iterable[str] = BACKTRACK_MARKERS) ->
             if stripped or delim:
                 result.append((seg, delim))
             continue
+        remainder = stripped[len(matched):].strip(" ,")
+        following = not remainder and i < len(parts)
+        replacement = parts[i].strip() if following else remainder
+        previous = result[-1][0] if result else ""
+        revised = _replace_tail(previous, replacement)
+        if revised is not None:
+            if following:
+                delim = parts[i + 1]
+                i += 2
+            result[-1] = (revised, delim)
+            continue
+        if matched in ("i mean", "no wait", "wait no", "actually no", "sorry"):
+            # A complete restart repeats the beginning of the request, as
+            # in "send it Monday, no wait send it Friday". Avoid dropping a
+            # clause for conversational uses such as "I mean business".
+            beginning = previous.lower().split()[:2]
+            if (
+                len(beginning) < 2 or matched == "sorry"
+                or beginning != replacement.lower().split()[:2]
+            ):
+                result.append((seg, delim))
+                continue
         if result:
             result.pop()
-        remainder = stripped[len(matched):].strip(" ,")
         if remainder:
             result.append((" " + remainder, delim))
         # An empty remainder drops the marker segment and its delimiter too;
@@ -100,14 +163,31 @@ def apply_backtracking(text: str, markers: Iterable[str] = BACKTRACK_MARKERS) ->
     return normalize_whitespace(rebuilt)
 
 
-def clean_transcript(text: str, fillers: Iterable[str] = FILLER_WORDS) -> str:
+def clean_transcript(
+    text: str, fillers: Iterable[str] = FILLER_WORDS, *, language: str | None = None
+) -> str:
     """Rule-based cleanup that runs before (or instead of) the LLM polish.
 
     Fillers are removed *before* backtracking: a filler segment between the
     retracted text and the marker ("email John, um, scratch that, ...") would
     otherwise be popped in place of the text being retracted.
     """
-    return apply_backtracking(remove_fillers(text, fillers))
+    # An unknown auto-detected language is unsafe for English-only rules.
+    # "um" and "er", for instance, are everyday German words.
+    if language and language.lower().split("-")[0] not in ("en", "english"):
+        return normalize_whitespace(text)
+    # Some recognizers omit commas. With no clause boundaries, only
+    # replace adjacent values of the same kind and leave other speech alone.
+    text = remove_fillers(text, fillers)
+    text = _INLINE_CORRECTION.sub(lambda m: _replace_tail(m[1], m[2]) or m[0], text)
+    return apply_backtracking(text)
+
+
+@lru_cache(maxsize=4096)
+def _phrase_pattern(text: str) -> re.Pattern[str]:
+    """Reuse compiled expressions across dictations even for large glossaries."""
+    escaped = re.escape(text).replace(r"\ ", r"\s+")
+    return re.compile(rf"(?i)(?<!\w){escaped}(?!\w)")
 
 
 def enforce_dictionary_detailed(text: str, terms: Iterable[str]) -> tuple[str, dict[str, int]]:
@@ -124,13 +204,10 @@ def enforce_dictionary_detailed(text: str, terms: Iterable[str]) -> tuple[str, d
         stripped = term.strip()
         if not stripped:
             continue
-        escaped = re.escape(stripped).replace(r"\ ", r"\s+")
         # The term goes through a lambda (like expand_snippets), never as a
         # replacement template: a backslash in it ("AC\DC", "C:\Users") would
         # otherwise be parsed as a group reference/escape by re.subn.
-        text, count = re.subn(
-            rf"(?i)(?<!\w){escaped}(?!\w)", lambda _m, _t=stripped: _t, text
-        )
+        text, count = _phrase_pattern(stripped).subn(lambda _m, _t=stripped: _t, text)
         if count:
             counts[stripped] = counts.get(stripped, 0) + count
     return text, counts
@@ -150,24 +227,34 @@ def enforce_dictionary(text: str, terms: Iterable[str]) -> tuple[str, int]:
     return text, sum(counts.values())
 
 
-def expand_snippets(text: str, snippets: Mapping[str, str]) -> tuple[str, int]:
-    """Replace spoken trigger phrases with their stored expansions.
+def snippet_matches(text: str, snippets: Mapping[str, str]) -> list[tuple[int, int, str]]:
+    """Find non-overlapping triggers once, preferring the longest at each start."""
+    candidates = [
+        (match.start(), match.end(), trigger)
+        for trigger in snippets if trigger.strip()
+        for match in _phrase_pattern(trigger.strip()).finditer(text)
+    ]
+    matches = []
+    for start, end, trigger in sorted(candidates, key=lambda m: (m[0], -m[1])):
+        if not matches or start >= matches[-1][1]:
+            matches.append((start, end, trigger))
+    return matches
 
-    Triggers match case-insensitively on word boundaries; longer triggers win
-    so ``"sig block work"`` is preferred over ``"sig block"``.
 
-    Returns ``(text, count)`` where ``count`` is the number of substitutions
-    performed across all triggers.
-    """
-    total = 0
-    for trigger in sorted(snippets, key=len, reverse=True):
-        if not trigger.strip():
-            continue
-        escaped = re.escape(trigger.strip()).replace(r"\ ", r"\s+")
+def expand_snippets(
+    text: str, snippets: Mapping[str, str], variables: Callable[[str], str] | None = None
+) -> tuple[str, int]:
+    """Resolve only matched expansions, without interpreting their contents again."""
+    matches = snippet_matches(text, snippets)
+    parts: list[str] = []
+    cursor = 0
+    for start, end, trigger in matches:
+        parts.append(text[cursor:start])
         expansion = snippets[trigger]
-        text, count = re.subn(rf"(?i)(?<!\w){escaped}(?!\w)", lambda _m, _e=expansion: _e, text)
-        total += count
-    return text, total
+        parts.append(variables(expansion) if variables else expansion)
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts), len(matches)
 
 
 def apply_dictation_commands(text: str) -> tuple[str, list[str]]:

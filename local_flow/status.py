@@ -14,7 +14,7 @@ from abc import ABC, abstractmethod
 from typing import Literal
 
 State = Literal[
-    "idle", "recording", "processing", "inserted", "error", "warning", "preview"
+    "idle", "recording", "processing", "inserted", "copied", "held", "error", "warning", "preview"
 ]
 
 
@@ -76,6 +76,9 @@ class ConsoleReporter(StatusReporter):
         self._preview_pending = False
 
     def notify(self, state: State, detail: str = "") -> None:
+        if state in ("copied", "held"):
+            print(detail, file=sys.stderr)
+            return
         if state == "preview":
             print(f"\r… {detail[:70]}", end="", file=sys.stderr, flush=True)
             self._preview_pending = True

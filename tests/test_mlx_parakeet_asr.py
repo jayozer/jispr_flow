@@ -121,11 +121,12 @@ def test_transcribe_path_uses_public_path_api(monkeypatch, tmp_path):
     assert model.calls[0][0] == str(path)
 
 
-def test_missing_ffmpeg_fails_before_optional_import(monkeypatch):
+def test_missing_ffmpeg_only_blocks_path_api(monkeypatch):
+    _install_fake(monkeypatch, FakeParakeetModel())
     monkeypatch.setattr("local_flow.asr.mlx_parakeet_asr.shutil.which", lambda _name: None)
 
     with pytest.raises(ASRBackendMissingError, match="FFmpeg") as exc_info:
-        MlxParakeetTranscriber()
+        MlxParakeetTranscriber().transcribe_path(Path("sample.mp3"))
 
     assert "brew install ffmpeg" in exc_info.value.hint
 
@@ -142,3 +143,71 @@ def test_model_load_failure_is_actionable(monkeypatch):
         MlxParakeetTranscriber()
 
     assert "parakeet-tdt-0.6b-v3" in exc_info.value.hint
+
+
+def test_native_pcm_and_dynamic_boosting_stay_on_owned_worker(monkeypatch):
+    from array import array
+
+    class Audio(list):
+        def astype(self, dtype):
+            return self
+
+        def __truediv__(self, divisor):
+            return [sample / divisor for sample in self]
+
+    calls = []
+    model = FakeParakeetModel()
+    model.preprocessor_config = SimpleNamespace(sample_rate=16000, hop_length=2)
+    model.vocabulary = ["▁test"]
+
+    def generate(mel, **options):
+        assert threading.get_ident() == model.load_thread
+        calls.append((mel, options))
+        return [SimpleNamespace(text=" speech ")]
+
+    model.generate = generate
+    _install_fake(monkeypatch, model)
+    monkeypatch.setattr("local_flow.asr.mlx_parakeet_asr.shutil.which", lambda _: None)
+    module = sys.modules["parakeet_mlx"]
+    module.Beam = module.DecodingConfig = SimpleNamespace
+    module.boost = SimpleNamespace(
+        words=lambda weights, boundary: weights if boundary else None,
+        prebind=lambda f, words: words,
+        lift=lambda words, vocabulary: words,
+    )
+    monkeypatch.setitem(
+        sys.modules, "parakeet_mlx.audio", SimpleNamespace(get_logmel=lambda x, cfg: x)
+    )
+    numpy = SimpleNamespace(int16="h", frombuffer=lambda pcm, dtype: array(dtype, pcm))
+    core = SimpleNamespace(array=Audio, float32="float")
+    monkeypatch.setitem(sys.modules, "numpy", numpy)
+    monkeypatch.setitem(sys.modules, "mlx", SimpleNamespace(core=core))
+    monkeypatch.setitem(sys.modules, "mlx.core", core)
+    monkeypatch.setattr(
+        "local_flow.asr.mlx_parakeet_asr.tempfile.NamedTemporaryFile",
+        lambda **kwargs: pytest.fail("no temporary audio should be written"),
+    )
+    caller = threading.get_ident()
+    terms = ["JiSpr", "jispr", "  Test  "]
+
+    def provider():
+        assert threading.get_ident() == caller
+        return terms
+
+    transcriber = MlxParakeetTranscriber(boost_vocabulary=True)
+    transcriber.set_vocabulary_provider(provider)
+    try:
+        transcriber.prepare_live()
+        transcriber.prepare_live()
+        assert len(calls) == 1 and not calls[0][1]
+        assert transcriber.transcribe(b"\x00\x80\x00\x40\xff", 16000) == "speech"
+        assert calls[1][0] == [-1.0, 0.5]
+        beam = calls[1][1]["decoding_config"].decoding
+        assert beam.beam_size == 2 and beam.booster == {"jispr": 2.0, "test": 2.0}
+        terms.clear()
+        assert transcriber.transcribe(bytes(4), 16000) == "speech"
+        assert not calls[2][1]
+        assert transcriber.transcribe(bytes(3), 16000) == ""
+        assert len(calls) == 3
+    finally:
+        transcriber.close()

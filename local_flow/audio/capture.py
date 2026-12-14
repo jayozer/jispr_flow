@@ -146,6 +146,8 @@ class SounddeviceSource(AudioSource):
         self.sample_rate = sample_rate
         self.preferred = list(preferred) if preferred else []
         self._level_callback: Callable[[bytes], None] | None = None
+        self._preview_callback: Callable[[bytes], None] | None = None
+        self.input_overflows = 0
 
         if device is not None:
             self.device = device
@@ -204,6 +206,9 @@ class SounddeviceSource(AudioSource):
     def set_level_callback(self, callback: Callable[[bytes], None] | None) -> None:
         self._level_callback = callback
 
+    def set_preview_callback(self, callback: Callable[[bytes], None] | None) -> None:
+        self._preview_callback = callback
+
     def _publish_level_frame(self, frame: bytes) -> None:
         callback = self._level_callback
         if callback is None:
@@ -221,8 +226,9 @@ class SounddeviceSource(AudioSource):
 
         def callback(indata, _frames, _time, _status) -> None:
             frame = bytes(indata)
-            self._publish_level_frame(frame)
             frame_queue.put(frame)
+            if getattr(_status, "input_overflow", False):
+                self.input_overflows += 1
 
         stream = self._open_stream(frame_bytes, callback)
         with stream:
@@ -235,7 +241,9 @@ class SounddeviceSource(AudioSource):
                 # quiet queue, end the iteration once the stream reports
                 # itself no longer active.
                 try:
-                    yield frame_queue.get(timeout=_FRAMES_LIVENESS_TIMEOUT_S)
+                    frame = frame_queue.get(timeout=_FRAMES_LIVENESS_TIMEOUT_S)
+                    self._publish_level_frame(frame)
+                    yield frame
                 except queue.Empty:
                     if not getattr(stream, "active", True):
                         return
@@ -246,11 +254,23 @@ class SounddeviceSource(AudioSource):
 
         def callback(indata, _frames, _time, _status) -> None:
             frame = bytes(indata)
-            self._publish_level_frame(frame)
             chunks.append(frame)
+            if getattr(_status, "input_overflow", False):
+                self.input_overflows += 1
 
         stream = self._open_stream(frame_bytes, callback)
+        # Keep PortAudio's real-time callback free of UI IPC and recognition.
+        # Coalesce the meter and drain captured frames on the recording thread.
+        seen = 0
         with stream:
-            while not stop.wait(timeout=0.02):
-                pass
+            while not stop.wait(timeout=0.04):
+                count = len(chunks)
+                if count == seen:
+                    continue
+                preview = self._preview_callback
+                if preview is not None:
+                    for i in range(seen, count):
+                        preview(chunks[i])
+                self._publish_level_frame(chunks[count - 1])
+                seen = count
         return b"".join(chunks)

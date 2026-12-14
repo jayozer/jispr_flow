@@ -17,6 +17,7 @@ from local_flow.asr.benchmark import audio_duration_s, word_error_rate
 from local_flow.errors import LocalFlowError
 from local_flow.llm.lmstudio import LMStudioClient, StreamResult
 from local_flow.personalization.store import PersonalizationStore
+from local_flow.polish.polisher import TranscriptPolisher
 from local_flow.polish.prompting import build_polish_messages
 from local_flow.polish.rules import (
     apply_dictation_commands,
@@ -24,9 +25,11 @@ from local_flow.polish.rules import (
     clean_transcript,
     enforce_dictionary,
     expand_snippets,
+    extract_dictionary_additions,
 )
+from local_flow.polish.s1_mini import is_s1_mini
 
-_PUNCTUATION = re.compile(r"[.,!?;:]")
+_WORD_OR_PUNCTUATION = re.compile(r"\w+|[.,!?;:]")
 
 
 @dataclass(frozen=True)
@@ -154,19 +157,37 @@ def load_frozen(path: Path) -> list[FrozenTranscript]:
         raise LocalFlowError(f"Could not read frozen ASR results {path}: {exc}") from exc
 
 
+def _token_count(item: str, text: str) -> int:
+    """Keep whole names, prices, decimals, paths and identifiers distinct."""
+    if not item:
+        return 0
+    pattern = rf"(?<![\w$£€¥₹./\\@+-])(?<!\d[,:]){re.escape(item)}(?![\w/\\@%+-]|[.,:]\w)"
+    return len(re.findall(pattern, text))
+
+
 def _ratio(items: Sequence[str], text: str, *, case_sensitive: bool = True) -> float:
     if not items:
         return 1.0
     haystack = text if case_sensitive else text.casefold()
-    hits = sum(
-        1 for item in items if (item if case_sensitive else item.casefold()) in haystack
-    )
+    expected = Counter(item if case_sensitive else item.casefold() for item in items)
+    hits = sum(min(n, _token_count(item, haystack)) for item, n in expected.items())
     return hits / len(items)
 
 
+def _punctuation_positions(text: str) -> Counter[tuple[int, str]]:
+    positions: Counter[tuple[int, str]] = Counter()
+    words = 0
+    for token in _WORD_OR_PUNCTUATION.findall(text):
+        if token in ".,!?;:":
+            positions[words, token] += 1
+        else:
+            words += 1
+    return positions
+
+
 def punctuation_f1(expected: str, actual: str) -> float:
-    expected_counts = Counter(_PUNCTUATION.findall(expected))
-    actual_counts = Counter(_PUNCTUATION.findall(actual))
+    expected_counts = _punctuation_positions(expected)
+    actual_counts = _punctuation_positions(actual)
     if not expected_counts and not actual_counts:
         return 1.0
     true_positive = sum((expected_counts & actual_counts).values())
@@ -178,19 +199,18 @@ def punctuation_f1(expected: str, actual: str) -> float:
 def filler_removal_rate(fillers: Sequence[str], final: str) -> float:
     if not fillers:
         return 1.0
-    remaining = 0
-    for filler in fillers:
-        if re.search(rf"(?i)(?<!\w){re.escape(filler)}(?!\w)", final):
-            remaining += 1
-    return 1.0 - remaining / len(fillers)
+    return 1.0 - _ratio(fillers, final, case_sensitive=False)
 
 
 def _finalize(text: str, store: PersonalizationStore, *, cleanup_level: str) -> str:
+    if cleanup_level == "literal":
+        return text
     text, _ = enforce_dictionary(text, store.dictionary_terms())
-    text, _ = expand_snippets(text, store.snippets())
     text, _actions = apply_dictation_commands(text)
     if cleanup_level != "none":
         text, _ = apply_spoken_code_syntax(text)
+    text, _ = extract_dictionary_additions(text)
+    text, _ = expand_snippets(text, store.snippets())
     return text
 
 
@@ -226,26 +246,51 @@ def benchmark_polishers(
     reviews: list[dict] = []
 
     for model in models:
-        client = client_factory(model)
+        # Rules and S1-mini do not stream. Use their live protocol and
+        # leave first-token timings absent instead of inventing a value.
+        rules = model == "rules" or cleanup_level in ("none", "literal")
+        client = None if rules else client_factory(model)
+        direct = rules or is_s1_mini(model)
+        polisher = TranscriptPolisher(
+            client, store, style=style, level=cleanup_level, system_prompt=system_prompt,
+        )
         try:
             for case in cases:
                 row = frozen_by_id[case.id]
-                cleaned = clean_transcript(row.raw)
-                messages = build_polish_messages(
-                    cleaned,
-                    dictionary_terms=store.dictionary_terms(),
-                    style_name=style_name,
-                    style_rules=style_rules,
-                    level=cleanup_level,
-                    additional_system_prompt=system_prompt,
-                )
-                streamed: list[StreamResult] = [
-                    client.chat_stream(messages) for _index in range(runs)
-                ]
-                polished = streamed[0].text
+                ttft: list[float] = []
+                totals: list[float] = []
+                warnings: list[str] = []
+                mode = "streaming"
+                if direct:
+                    for index in range(runs):
+                        start = time.perf_counter()
+                        output = polisher.polish(row.raw, language=case.language)
+                        totals.append(time.perf_counter() - start)
+                        if index == 0:
+                            cleaned, polished = output.cleaned, output.polished
+                            warnings = output.warnings
+                            mode = "completion" if output.used_llm else "rules"
+                else:
+                    assert client is not None
+                    cleaned = clean_transcript(row.raw, language=case.language)
+                    messages = build_polish_messages(
+                        cleaned,
+                        dictionary_terms=store.dictionary_terms()[:64],
+                        style_name=style_name,
+                        style_rules=style_rules,
+                        level=cleanup_level,
+                        additional_system_prompt=system_prompt,
+                    )
+                    streamed: list[StreamResult] = [
+                        client.chat_stream(messages) for _index in range(runs)
+                    ]
+                    ttft = [item.first_token_s for item in streamed]
+                    totals = [item.total_s for item in streamed]
+                    polished = streamed[0].text
                 final = _finalize(polished, store, cleanup_level=cleanup_level)
                 protected_corruption = any(
-                    token in row.raw and token not in final for token in case.protected_tokens
+                    _token_count(token, row.raw) > _token_count(token, final)
+                    for token in case.protected_tokens
                 )
                 blind_id = _blind_id(model, case.id, row.raw, final)
                 results.append(
@@ -259,17 +304,19 @@ def benchmark_polishers(
                         "cleaned": cleaned,
                         "polished": polished,
                         "final": final,
+                        "polish_mode": mode,
+                        "warnings": warnings,
                         "wer": row.wer,
                         "proper_name_accuracy": _ratio(case.proper_names, final),
                         "punctuation_f1": punctuation_f1(case.intended, final),
                         "filler_removal": filler_removal_rate(case.fillers, final),
                         "protected_token_accuracy": _ratio(case.protected_tokens, final),
                         "protected_corruption": protected_corruption,
-                        "first_token_s": [item.first_token_s for item in streamed],
-                        "polish_total_s": [item.total_s for item in streamed],
-                        "post_capture_s": row.asr_latency_s + streamed[0].total_s,
+                        "first_token_s": ttft,
+                        "polish_total_s": totals,
+                        "post_capture_s": row.asr_latency_s + totals[0],
                         "capture_to_insertion_s": (
-                            row.audio_duration_s + row.asr_latency_s + streamed[0].total_s
+                            row.audio_duration_s + row.asr_latency_s + totals[0]
                         ),
                     }
                 )
@@ -284,7 +331,8 @@ def benchmark_polishers(
                     }
                 )
         finally:
-            client.close()
+            if client is not None:
+                client.close()
 
     aggregates = []
     for model in models:
@@ -306,20 +354,20 @@ def benchmark_polishers(
             + 0.10 * means["filler_removal"]
             + 0.30 * means["protected_token_accuracy"]
         )
+        first_tokens = [timing for row in model_rows for timing in row["first_token_s"]]
         aggregates.append(
             {
                 "model": model,
                 **means,
                 "quality_score": quality,
-                "median_first_token_s": statistics.median(
-                    timing for row in model_rows for timing in row["first_token_s"]
-                ),
+                "median_first_token_s": statistics.median(first_tokens) if first_tokens else None,
                 "median_polish_total_s": statistics.median(
                     timing for row in model_rows for timing in row["polish_total_s"]
                 ),
                 "protected_corruptions": sum(
                     bool(row["protected_corruption"]) for row in model_rows
                 ),
+                "rules_only_cases": sum(row["polish_mode"] == "rules" for row in model_rows),
             }
         )
     return {
@@ -369,11 +417,19 @@ def apply_reviews(report: dict, reviews: Sequence[dict]) -> dict:
             unsafe_models.add(row["model"])
         if row["protected_corruption"]:
             unsafe_models.add(row["model"])
-    eligible = [row for row in report["aggregates"] if row["model"] not in unsafe_models]
+    # S1-mini intentionally uses local rules for some inputs (e.g. another
+    # language). A model that never actually ran cannot win on fallback times.
+    ran = {row["model"] for row in report["results"] if row.get("polish_mode") != "rules"}
+    eligible = [
+        row for row in report["aggregates"]
+        if row["model"] not in unsafe_models and (row["model"] == "rules" or row["model"] in ran)
+    ]
     winner = None
     if eligible:
         best_quality = max(row["quality_score"] for row in eligible)
-        shortlist = [row for row in eligible if best_quality - row["quality_score"] <= 0.02]
+        # Include a score of 0.98 when the best is 1.0. Subtracting
+        # nearly equal scores can push the difference just above 0.02.
+        shortlist = [row for row in eligible if row["quality_score"] >= best_quality - 0.02]
         winner = min(shortlist, key=lambda row: row["median_polish_total_s"])["model"]
     updated = dict(report)
     updated["recommendation"] = winner

@@ -6,7 +6,12 @@ struct WritingSettingsView: View {
     var body: some View {
         DetailPage("Writing", subtitle: "Shape the text JiSpr inserts for you.") {
             SectionCard("Polish and Style") {
-                pickerRow("Cleanup level", key: "cleanup_level", options: store.options("cleanup_level"))
+                pickerRow(
+                    "Cleanup level", key: "cleanup_level", options: store.options("cleanup_level"),
+                    help: store.stringValue("cleanup_level") == "literal"
+                        ? "Insert the raw transcript without commands, aliases or rewriting."
+                        : "Choose Developer Mode for literal text, file paths and code."
+                )
                 pickerRow("Writing style", key: "style", options: store.snapshot?.styles ?? [])
                 SettingRow(
                     "Additional prompt",
@@ -27,18 +32,39 @@ struct WritingSettingsView: View {
             }
 
             SectionCard("Context and Insertion") {
-                toggleRow(
-                    "Per-app style",
-                    help: "Use app-specific writing and insertion rules.",
-                    key: "context_styles"
+                pickerRow(
+                    "Streaming", key: "streaming", options: store.options("streaming"),
+                    help: "Live preview shows drafts in the floating pill. Sentence insertion requires hands-free mode."
                 )
+                if store.stringValue("streaming") == "live-preview" && !store.boolValue("floating_pill") {
+                    Label("Enable the floating pill in Appearance to see live drafts.", systemImage: "info.circle")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
                 toggleRow(
                     "Focused-field context",
                     help: "Read nearby text locally so new writing continues naturally.",
                     key: "context_awareness"
                 )
                 pickerRow("Insert method", key: "insert_method", options: store.options("insert_method"))
-                pickerRow("Streaming", key: "streaming", options: store.options("streaming"))
+                toggleRow(
+                    "Preserve clipboard",
+                    help: "Restore the previous clipboard after pasting unless something else was copied.",
+                    key: "preserve_clipboard"
+                )
+            }
+
+            SectionCard("Local Translation") {
+                SettingRow(
+                    "Translate into",
+                    help: "Enter a language or leave blank to turn off. Requires a general-purpose LM Studio model.",
+                    source: store.source("translation_target"),
+                    editable: store.isEditable("translation_target")
+                ) {
+                    TextField("Spanish, French…", text: store.stringBinding("translation_target"))
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 240)
+                        .accessibilityLabel("Translation target language")
+                }
             }
 
             SectionCard("Transforms", subtitle: "Optional rewrites after dictation") {
@@ -80,12 +106,22 @@ struct WritingSettingsView: View {
         _ title: String,
         key: String,
         options: [String],
-        emptyLabel: String = ""
+        emptyLabel: String = "",
+        help: String? = nil
     ) -> some View {
-        SettingRow(title, source: store.source(key), editable: store.isEditable(key)) {
-            Picker("", selection: store.stringBinding(key)) {
+        SettingRow(title, help: help, source: store.source(key), editable: store.isEditable(key)) {
+            Picker(title, selection: store.stringBinding(key)) {
                 ForEach(options, id: \.self) { value in
-                    Text(value.isEmpty ? emptyLabel : value).tag(value)
+                    if key == "cleanup_level" {
+                        Text(AppProfile.cleanupTitle(value)).tag(value)
+                    } else if key == "streaming" {
+                        Text(value == "live-preview" ? "Live preview" :
+                            value == "sentence" ? "Sentence insertion" : "Off")
+                            .tag(value)
+                            .disabled(value == "sentence" && store.stringValue("mode") != "hands-free")
+                    } else {
+                        Text(value.isEmpty ? emptyLabel : value).tag(value)
+                    }
                 }
             }
             .labelsHidden()
@@ -101,7 +137,7 @@ struct WritingSettingsView: View {
             source: store.source(key),
             editable: store.isEditable(key)
         ) {
-            Toggle("", isOn: store.boolBinding(key))
+            Toggle(title, isOn: store.boolBinding(key))
                 .labelsHidden()
                 .toggleStyle(.switch)
         }

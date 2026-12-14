@@ -24,6 +24,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import platform
 import sys
 import threading
@@ -46,6 +47,7 @@ from local_flow.config import (
     resolve_asr_profile,
 )
 from local_flow.errors import ConfigError, HotkeyBackendMissingError, LocalFlowError
+from local_flow.live import LiveUtterance, warm_model
 from local_flow.personalization.store import PersonalizationStore
 from local_flow.status import ConsoleReporter, StatusReporter
 
@@ -109,11 +111,12 @@ def _fail(exc: LocalFlowError) -> int:
 
 
 def _build_chat_client(config: Config):
+    """Explicit commands, selection transforms and chat always need the rewrite model."""
     from local_flow.llm.lmstudio import LMStudioClient
 
     return LMStudioClient(
         base_url=config.lmstudio_base_url,
-        model=config.lmstudio_model,
+        model=config.rewrite_model if config.polish_backend == "auto" else config.lmstudio_model,
         timeout=config.lmstudio_timeout,
     )
 
@@ -122,6 +125,16 @@ def _build_polish_chat_client(config: Config):
     """Return LM Studio for polish, or ``None`` for deterministic rules."""
     if config.polish_backend == "rules":
         return None
+    if config.polish_backend == "auto":
+        from local_flow.llm.lmstudio import LMStudioClient
+        from local_flow.llm.routing import AutomaticPolishClient
+
+        normalizer = LMStudioClient(
+            base_url=config.lmstudio_base_url,
+            model=config.normalizer_model,
+            timeout=config.lmstudio_timeout,
+        )
+        return AutomaticPolishClient(normalizer, _build_chat_client(config))
     return _build_chat_client(config)
 
 
@@ -147,6 +160,10 @@ def _is_english_only_model(model: str) -> bool:
 
 
 def _build_transcriber(config: Config):
+    if config.asr_backend == "apple-dictation":
+        from local_flow.asr.apple_dictation import AppleDictationTranscriber
+
+        return AppleDictationTranscriber(config.asr_language)
     if config.asr_language != "en" and _is_english_only_model(config.asr_model):
         raise ConfigError(
             f"asr_language={config.asr_language!r} is not compatible with "
@@ -182,6 +199,7 @@ def _build_transcriber(config: Config):
         return MlxParakeetTranscriber(
             model=config.asr_model,
             language=config.asr_language,
+            **({"boost_vocabulary": True} if config.parakeet_boost else {}),
         )
     from local_flow.asr.faster_whisper_asr import FasterWhisperTranscriber
 
@@ -234,7 +252,7 @@ def _build_vad(config: Config):
     return EnergyVAD(threshold)
 
 
-def _insertion_sinks(method: str) -> list | None:
+def _insertion_sinks(method: str, preserve: bool = False) -> list | None:
     """Return the ordered list of low-level sinks for one ``insert_method``.
 
     Shared by ``_build_sink`` (single sink for ``config.insert_method``) and
@@ -249,17 +267,17 @@ def _insertion_sinks(method: str) -> list | None:
     )
 
     return {
-        "paste": [ClipboardPasteSink()],
+        "paste": [ClipboardPasteSink(preserve)],
         "type": [TypingSink()],
         "clipboard": [ClipboardOnlySink()],
-        "auto": [ClipboardPasteSink(), TypingSink(), ClipboardOnlySink()],
+        "auto": [ClipboardPasteSink(preserve), TypingSink(), ClipboardOnlySink()],
     }.get(method)
 
 
 def _build_sink(config: Config):
     from local_flow.insertion.base import InsertionManager
 
-    sinks = _insertion_sinks(config.insert_method)
+    sinks = _insertion_sinks(config.insert_method, config.preserve_clipboard)
     if sinks is None:
         raise LocalFlowError(
             f"Unknown insert method {config.insert_method!r}.",
@@ -268,7 +286,7 @@ def _build_sink(config: Config):
     return InsertionManager(sinks)
 
 
-def _build_sinks_by_method() -> dict[str, object]:
+def _build_sinks_by_method(preserve: bool = False) -> dict[str, object]:
     """Build one :class:`InsertionManager` per known insert method.
 
     Used by the context router so a per-app ``"insert": "type"`` rule can
@@ -279,7 +297,7 @@ def _build_sinks_by_method() -> dict[str, object]:
     return {
         method: InsertionManager(sinks)
         for method in ("auto", "paste", "type", "clipboard")
-        if (sinks := _insertion_sinks(method)) is not None
+        if (sinks := _insertion_sinks(method, preserve)) is not None
     }
 
 
@@ -317,7 +335,7 @@ def _build_router(config: Config, store: PersonalizationStore):
     return ContextRouter(
         provider=create_frontmost_provider(),
         rules=rules,
-        sinks_by_method=_build_sinks_by_method(),
+        sinks_by_method=_build_sinks_by_method(config.preserve_clipboard),
     )
 
 
@@ -357,7 +375,10 @@ def _build_pipeline(config: Config, chat_client, sink, transcriber: Transcriber 
     # A bound method, not a snapshot: newly learned/spoken dictionary terms
     # bias the very next ASR call without restarting the session. Backends
     # that do not support vocabulary hints inherit Transcriber's no-op hook.
-    transcriber.set_vocabulary_provider(store.dictionary_terms)
+    from local_flow.context.profiles import speech_hints
+    from local_flow.personalization.variables import expand_variables
+
+    transcriber.set_vocabulary_provider(lambda: [*speech_hints.get(), *store.dictionary_terms()])
     _, style_rules = store.style_rules(config.style)
     polisher = TranscriptPolisher(
         chat_client,
@@ -393,6 +414,8 @@ def _build_pipeline(config: Config, chat_client, sink, transcriber: Transcriber 
         field_text=_build_field_text(config),
         corrections=CorrectionStore(config.data_dir),
         frontmost=create_frontmost_provider(),
+        translation_target=config.translation_target.strip(),
+        snippet_variables=expand_variables,
     )
 
 
@@ -473,6 +496,8 @@ def _polish_text(
         expand_snippets,
     )
 
+    if config.cleanup_level == "literal":
+        return text, [], []
     store = PersonalizationStore(config.data_dir)
     chat_client = None if no_llm else _build_polish_chat_client(config)
     polisher = TranscriptPolisher(
@@ -483,10 +508,12 @@ def _polish_text(
         system_prompt=config.lmstudio_system_prompt,
         language=config.asr_language,
     )
-    result = polisher.polish(text, language=config.asr_language)
+    result = polisher.polish(
+        text, language=config.asr_language, translation_target=config.translation_target.strip()
+    )
     final, _dict_count = enforce_dictionary(result.polished, store.dictionary_terms())
-    final, _snippet_count = expand_snippets(final, store.snippets())
     final, actions = apply_dictation_commands(final)
+    final, _snippet_count = expand_snippets(final, store.snippets())
     return final, actions, list(result.warnings)
 
 
@@ -893,6 +920,9 @@ def _cmd_check(_args: argparse.Namespace, config: Config) -> int:
     print(f"  ASR model     : {config.asr_model} (language: {config.asr_language})")
     print(f"  ASR profile   : {config.asr_profile}")
     print(f"  polish backend: {config.polish_backend}")
+    if config.polish_backend == "auto":
+        print(f"  English polish: {config.normalizer_model}")
+        print(f"  rewrites      : {config.rewrite_model}")
 
     if config.context_styles:
         from local_flow.context.frontmost import create_frontmost_provider
@@ -947,10 +977,14 @@ def _cmd_check(_args: argparse.Namespace, config: Config) -> int:
         ("pynput", "pynput", "desktop"),
         ("pyperclip", "pyperclip", "desktop"),
     ):
-        try:
-            __import__(module)
+        # Checking package presence must not initialize Metal or install hooks.
+        if module in sys.modules:
+            installed = sys.modules[module] is not None
+        else:
+            installed = importlib.util.find_spec(module) is not None
+        if installed:
             print(f"  {label:<14}: installed")
-        except (ImportError, OSError):
+        else:
             print(f"  {label:<14}: missing (install with: uv sync --extra {extra})")
     print("check done (informational; run 'local-flow demo' for a full pipeline test)")
     return 0
@@ -1379,6 +1413,7 @@ def _handle_utterance(
     normalize_audio: bool = False,
     max_utterance_min: int = 20,
     sink_override: TextSink | None = None,
+    live: LiveUtterance | None = None,
 ) -> None:
     """Run one captured utterance's PCM through the pipeline.
 
@@ -1424,7 +1459,10 @@ def _handle_utterance(
     (informational only -- it does not truncate or otherwise change what was
     already processed and inserted).
     """
-    reporter.notify("processing")
+    if live and hasattr(reporter, "processing"):
+        reporter.processing((time.monotonic() - live.released) * 1000)
+    else:
+        reporter.notify("processing")
     try:
         pending_path = (
             pending_store.save(pcm, sample_rate) if pending_store is not None else None
@@ -1432,10 +1470,19 @@ def _handle_utterance(
         process_kwargs = {"sink_override": sink_override} if sink_override is not None else {}
         if normalize_audio:
             process_kwargs["normalize_segments"] = True
-        result = pipeline.process_audio(pcm, sample_rate, **process_kwargs)
+        process = live.process if live else pipeline.process_audio
+        result = process(pcm, sample_rate, **process_kwargs)
+        if live and hasattr(reporter, "timing"):
+            reporter.timing({**live.timing(), "route": result.route})
+        if live and sink_override is None and result.final and hasattr(reporter, "remember"):
+            reporter.remember(result, live.focus)
         for warning in result.warnings:
             reporter.notify("warning", warning)
-        if result.final:
+        if getattr(result, "delivery", "") == "held":
+            reporter.notify("held", "Destination changed or stopped. Use Paste Last to recover.")
+        elif getattr(result, "delivery", "") == "copied":
+            reporter.notify("copied", "Copied to clipboard. Paste manually.")
+        elif result.final:
             reporter.notify("inserted", repr(result.final))
         if result.duration_s > max_utterance_min * 60:
             minutes = result.duration_s / 60
@@ -1465,6 +1512,8 @@ def _run_voice_command(
     pcm: bytes,
     sample_rate: int,
     reporter: StatusReporter,
+    *,
+    can_insert: Callable[[], bool] | None = None,
 ) -> None:
     """Route one voice-command-hotkey recording: transcribe, then apply it.
 
@@ -1531,10 +1580,16 @@ def _run_voice_command(
                     "warning", "voice command returned no text; selection left unchanged"
                 )
                 return
-            capture.replace(transformed)
+            if can_insert is None or can_insert():
+                capture.replace(transformed)
+            else:
+                capture.restore()
         else:
             capture.restore()  # nothing was selected; nothing to replace
-            pipeline.run_command(instruction, target_text=None)
+            if can_insert is None:
+                pipeline.run_command(instruction, target_text=None)
+            elif can_insert():
+                pipeline.run_command(instruction, target_text=None, can_insert=can_insert)
     except Exception as exc:
         capture.restore()
         message = getattr(exc, "message", str(exc))
@@ -1581,6 +1636,7 @@ def _build_run_dependencies(config: Config) -> RunDependencies:
     chat_client = _build_polish_chat_client(config)
     sink = _build_sink(config)
     pipeline = _build_pipeline(config, chat_client, sink)
+    pipeline.polisher.live_timeout = config.live_polish_timeout
     source = SounddeviceSource(
         sample_rate=config.sample_rate,
         preferred=parse_mic_priority(config.mic_priority),
@@ -1841,6 +1897,16 @@ def _run_loop(
     pipeline, source, vad, pending_store, normalize_audio, max_utterance_min, scratchpad_sink = (
         deps
     )
+    from local_flow.pipeline import DictationPipeline
+
+    def stopped() -> bool:
+        return stop_event is not None and stop_event.is_set()
+
+    def live_utterance(released: float, pad: bool = False):
+        if isinstance(pipeline, DictationPipeline):
+            return LiveUtterance(config, pipeline, stop_event, released, local_sink=pad)
+        return None
+
     if reporter.wants_audio_level:
         set_level_callback = getattr(source, "set_level_callback", None)
         if callable(set_level_callback):
@@ -1861,6 +1927,7 @@ def _run_loop(
         if mode == "hands-free":
             if not quiet:
                 print("hands-free dictation: speak; pause to insert. Ctrl+C to quit.")
+            warm_model(getattr(pipeline, "transcriber", None))
             reporter.notify("recording")
             # "sentence" streaming shortens the pause threshold that closes an
             # utterance so each sentence inserts while the next is still being
@@ -1892,6 +1959,7 @@ def _run_loop(
                     config.sample_rate,
                     frame_ms=config.vad_frame_ms,
                     silence_ms=silence_ms,
+                    **({"adaptive": True} if config.vad_adaptive else {}),
                 )
             ):
                 if stop_event is not None and stop_event.is_set():
@@ -1911,6 +1979,7 @@ def _run_loop(
                     normalize_audio,
                     max_utterance_min,
                     scratchpad_sink if pad_active[0] else None,
+                    live=live_utterance(time.monotonic(), pad_active[0]),
                 )
                 if preview_stream is not None:
                     # `segment_stream` only reveals an utterance boundary by
@@ -1923,10 +1992,8 @@ def _run_loop(
                     # inserted text.
                     preview_stream.reset()
         else:
-            if config.streaming != "off":
-                # Streaming (sentence-chunked insertion / live preview) only
-                # applies to hands-free mode; push-to-talk behaves exactly
-                # like `streaming=off` otherwise.
+            if config.streaming == "sentence":
+                # A held key defines one commit, even with provisional captions.
                 if not quiet:
                     print("streaming requires hands-free mode; ignoring")
 
@@ -2004,13 +2071,36 @@ def _run_loop(
                 owner = mic_owner[0]
                 return owner is not None and owner.thread.is_alive()
 
+            preview = None
+
+            def close_preview() -> None:
+                nonlocal preview
+                if preview is not None:
+                    preview.close()
+                    source.set_preview_callback(None)
+                    preview = None
+
             def _start(claim: list[_Recording | None], *, announce: bool) -> None:
+                nonlocal preview
                 if _mic_busy():
                     reporter.notify(
                         "warning", "microphone busy; finish the other recording first"
                     )
                     return
                 recording_active.set()
+                if config.streaming == "live-preview" and hasattr(source, "set_preview_callback"):
+                    from local_flow.asr.streaming import CoalescingPreview
+
+                    def show_preview(text: str) -> None:
+                        if (not stopped() and recording_active.is_set()
+                                and recording_announced["current"]):
+                            reporter.notify("preview", text)
+
+                    preview = CoalescingPreview(
+                        pipeline.transcriber, config.sample_rate, show_preview,
+                        submit=processor.submit,
+                    )
+                    source.set_preview_callback(preview.feed)
                 rec = _Recording(source, config.vad_frame_ms)
                 recorder["current"] = rec
                 mic_owner[0] = rec
@@ -2039,7 +2129,7 @@ def _run_loop(
                     recording_announced["current"] = True
                     reporter.notify("recording")
 
-            def _finish(claim: list[_Recording | None]) -> None:
+            def _finish(claim: list[_Recording | None], released: float) -> None:
                 claimed = claim[0]
                 if (
                     not recording_active.is_set()
@@ -2061,6 +2151,9 @@ def _run_loop(
                 recorder["current"] = None
                 if rec is None:
                     return
+                rec.stop.set()
+                close_preview()
+                live = live_utterance(released, pad_active[0])
                 pcm = rec.finish()
                 if pcm is None:
                     # The recorder thread outlived the join timeout (a
@@ -2107,15 +2200,18 @@ def _run_loop(
                         False,
                         max_utterance_min,
                         sink_override,
+                        live=live,
                     )
 
                 processor.submit(_process)
 
-            def finish() -> None:
-                _finish(keyboard_claim)
+            def wrapped_finish() -> None:
+                released = time.monotonic()
+                dispatcher.submit(lambda: _finish(keyboard_claim, released))
 
-            def finish_mouse() -> None:
-                _finish(mouse_claim)
+            def wrapped_mouse_finish() -> None:
+                released = time.monotonic()
+                dispatcher.submit(lambda: _finish(mouse_claim, released))
 
             def cancel() -> None:
                 if not recording_active.is_set():
@@ -2129,6 +2225,7 @@ def _run_loop(
                     # no mic claim of this callback's own to release.
                     return
                 recording_active.clear()
+                close_preview()
                 announced = recording_announced["current"]
                 recording_announced["current"] = False
                 rec = recorder["current"]
@@ -2170,6 +2267,7 @@ def _run_loop(
                     return
                 keyboard_claim[0] = None
                 recording_active.clear()
+                close_preview()
                 announced = recording_announced["current"]
                 recording_announced["current"] = False
                 rec = recorder["current"]
@@ -2197,11 +2295,10 @@ def _run_loop(
             # exclusion: no two tasks ever touch the LLM client, clipboard,
             # or sink concurrently.
             processor = CallbackDispatcher()
+            processor.submit(lambda: warm_model(getattr(pipeline, "transcriber", None)))
             wrapped_start = dispatcher.wrap(start)
-            wrapped_finish = dispatcher.wrap(finish)
             wrapped_cancel = dispatcher.wrap(cancel)
             wrapped_mouse_start = dispatcher.wrap(start_mouse)
-            wrapped_mouse_finish = dispatcher.wrap(finish_mouse)
             keyboard_start = wrapped_start
             configure_preroll = getattr(listener, "set_preroll_callbacks", None)
             if config.hotkey.lower() == "space" and callable(configure_preroll):
@@ -2215,6 +2312,8 @@ def _run_loop(
                 if config.mouse_enter_button:
 
                     def _press_enter() -> None:
+                        if stopped():
+                            return
                         try:
                             pipeline.sink.press_key("enter")
                         except LocalFlowError as exc:
@@ -2265,6 +2364,8 @@ def _run_loop(
                     last_transform_at = [0.0]
 
                     def _transform_tap(prompt: str = transform_prompt) -> None:
+                        if stopped():
+                            return
                         now = time.monotonic()
                         if _transform_tap_debounced(last_transform_at[0], now):
                             reporter.notify(
@@ -2295,6 +2396,9 @@ def _run_loop(
                                     "warning",
                                     "transform returned no text; selection left unchanged",
                                 )
+                                return
+                            if stopped():
+                                capture.restore()
                                 return
                             capture.replace(result)
                         except Exception as exc:
@@ -2428,7 +2532,7 @@ def _run_loop(
                     mic_owner[0] = None
 
                     def _process(pcm: bytes = pcm) -> None:
-                        if pcm:
+                        if pcm and not stopped():
                             reporter.notify("processing")
                             # Captured (not just built) first thing in this
                             # task, before the -- slower -- transcription
@@ -2437,7 +2541,8 @@ def _run_loop(
                             # release as the processor lane allows.
                             capture = _build_selection_capture(config)
                             _run_voice_command(
-                                deps, capture, pcm, config.sample_rate, reporter
+                                deps, capture, pcm, config.sample_rate, reporter,
+                                can_insert=lambda: not stopped(),
                             )
                         reporter.notify("idle")
 
@@ -2464,6 +2569,7 @@ def _run_loop(
                         daemon=True,
                     ).start()
 
+            listener_done = threading.Event()
             if stop_event is not None:
                 # AppKit (floating pill) and tray mode own the main thread,
                 # so their Quit action reaches this blocking native listener
@@ -2472,6 +2578,8 @@ def _run_loop(
                 # MLX can report leaked multiprocessing resources.
                 def stop_listener_when_requested() -> None:
                     stop_event.wait()
+                    if listener_done.is_set():
+                        return
                     stop_listener = getattr(listener, "stop", None)
                     if callable(stop_listener):
                         stop_listener()
@@ -2484,6 +2592,10 @@ def _run_loop(
             try:
                 listener.run(keyboard_start, wrapped_finish, wrapped_cancel)
             finally:
+                # Wake the watcher even if the backend returned on its own.
+                listener_done.set()
+                if stop_event is not None:
+                    stop_event.set()
                 # A native app-host reload stops the primary listener but
                 # keeps this Python process alive. Stop every companion
                 # listener too, otherwise old mouse/transform/command hooks
@@ -2501,6 +2613,7 @@ def _run_loop(
                         or cmd_recording_active.is_set()
                     )
                     recording_active.clear()
+                    close_preview()
                     cmd_recording_active.clear()
                     recorder["current"] = None
                     cmd_recorder["current"] = None
@@ -2523,6 +2636,8 @@ def _run_loop(
                 # queued by a listener as it stopped.
                 dispatcher.submit(_cleanup_active_recording)
                 cleanup_done.wait(timeout=_RECORDER_JOIN_TIMEOUT_S + 1.0)
+                dispatcher.close()
+                processor.close()
     except KeyboardInterrupt:
         print("\nbye")
         return 0

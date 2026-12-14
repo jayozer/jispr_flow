@@ -9,8 +9,8 @@ struct MenuBarContent: View {
         Button(store.statusTitle) {}
             .disabled(true)
 
-        if !store.stateDetail.isEmpty, store.stateDetail != store.statusTitle {
-            Button(store.stateDetail) {}
+        if store.state != .preview, !store.stateDetail.isEmpty, store.stateDetail != store.statusTitle {
+            Button(shortTitle(store.stateDetail)) {}
                 .disabled(true)
         }
 
@@ -40,6 +40,22 @@ struct MenuBarContent: View {
         } label: {
             Label("Guided Setup & Models…", systemImage: "checklist")
         }
+
+        Menu("Last Dictation") {
+            ForEach(LastDictationAction.allCases) { action in
+                Button {
+                    store.performLastDictationAction(action)
+                } label: {
+                    Label(action.title, systemImage: action.symbol)
+                }
+                .disabled(!store.canRecoverLast)
+            }
+            if let result = store.lastActionMessage {
+                Divider()
+                Button(shortTitle(result)) {}.disabled(true)
+            }
+        }
+        .disabled(!store.hasLastDictation || !store.isHostOnline)
 
         Button {
             openWindow(id: "teach-me-once")

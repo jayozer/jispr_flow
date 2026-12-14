@@ -15,6 +15,7 @@ from local_flow.context.router import ContextRouter, ResolvedContext
 from local_flow.errors import ConfigError, LMStudioError
 from local_flow.history.store import HistoryStore
 from local_flow.insertion.base import TextSink
+from local_flow.llm.routing import RULES_FALLBACK, AutomaticPolishClient
 from local_flow.personalization.corrections import CorrectionStore
 from local_flow.personalization.store import PersonalizationStore
 from local_flow.polish.polisher import TranscriptPolisher
@@ -25,6 +26,7 @@ from local_flow.polish.rules import (
     enforce_dictionary_detailed,
     expand_snippets,
     extract_dictionary_additions,
+    snippet_matches,
 )
 
 _WHISPER_MAX_GAIN = 24.0
@@ -44,6 +46,17 @@ class DictationResult:
     app_id: str = ""
     app_name: str = ""
     corrections_applied: int = 0
+    delivery: str = "inserted"
+    route: str = "Rules"
+
+
+def _stage(callback: Callable[[str], None] | None, name: str) -> None:
+    """An optional timing observer must never cause a duplicate delivery."""
+    if callback is not None:
+        try:
+            callback(name)
+        except Exception:
+            pass
 
 
 class DictationPipeline:
@@ -61,6 +74,8 @@ class DictationPipeline:
         corrections: CorrectionStore | None = None,
         frontmost: FrontmostAppProvider | None = None,
         on_dictation: Callable[[DictationResult], None] | None = None,
+        translation_target: str = "",
+        snippet_variables: Callable[[str], str] | None = None,
     ) -> None:
         self.transcriber = transcriber
         self.polisher = polisher
@@ -69,28 +84,14 @@ class DictationPipeline:
         self.command_mode = command_mode
         self.history = history
         self.router = router
-        # A resolved transform *prompt* (not a name -- the app layer resolves
-        # `config.auto_transform` against `store.transforms()` once at build
-        # time, see `local_flow.app._build_pipeline`), applied to the final
-        # text right before insertion. `None` (the default) is a complete
-        # no-op, byte-identical to before this feature existed.
         self.auto_transform_prompt = auto_transform_prompt
-        # E10 field-text awareness (see `local_flow.context.field_text`):
-        # best-effort reader of the focused field's existing text, consulted
-        # once per utterance right alongside `router.resolve()` (see
-        # `process_transcript`) and passed to `self.polisher.polish` as
-        # `field_context` -- except when that call's `sink_override` is set,
-        # in which case it's skipped entirely (the frontmost field isn't
-        # where the text is landing, see `process_transcript`). `None` (the
-        # default, and what every non-desktop build gets since
-        # `local_flow.app._build_pipeline` only constructs one when
-        # `config.context_awareness` is on) is a complete no-op --
-        # byte-identical to before this feature existed.
         self.field_text = field_text
         self.last_transcript: str = ""
         self.corrections = corrections
         self.frontmost = frontmost
         self.on_dictation = on_dictation
+        self.translation_target = translation_target
+        self.snippet_variables = snippet_variables
 
     def process_audio(
         self,
@@ -101,6 +102,10 @@ class DictationPipeline:
         silence_ms: int = 600,
         sink_override: TextSink | None = None,
         normalize_segments: bool = False,
+        *,
+        can_insert: Callable[[], bool] | None = None,
+        on_stage: Callable[[str], None] | None = None,
+        ctx: ResolvedContext | None = None,
     ) -> DictationResult:
         """Transcribe a PCM buffer (VAD-segmented when a VAD is given).
 
@@ -119,12 +124,17 @@ class DictationPipeline:
         if normalize_segments:
             segments = [normalize_peak(segment, max_gain=_WHISPER_MAX_GAIN) for segment in segments]
         texts = [self.transcriber.transcribe(seg, sample_rate) for seg in segments]
-        rough = " ".join(t.strip() for t in texts if t.strip())
+        _stage(on_stage, "recognition")
+        literal = self.polisher.level == "literal" or (ctx and ctx.cleanup_level == "literal")
+        rough = " ".join(texts) if literal else " ".join(t.strip() for t in texts if t.strip())
         duration_s = sum(len(seg) for seg in segments) / (2 * sample_rate) if sample_rate else 0.0
         result = self.process_transcript(
             rough,
             duration_s=duration_s,
             sink_override=sink_override,
+            can_insert=can_insert,
+            on_stage=on_stage,
+            ctx=ctx,
         )
         if pcm and not rough:
             result.warnings.append("no speech detected; nothing inserted")
@@ -135,6 +145,10 @@ class DictationPipeline:
         rough: str,
         duration_s: float = 0.0,
         sink_override: TextSink | None = None,
+        *,
+        can_insert: Callable[[], bool] | None = None,
+        on_stage: Callable[[str], None] | None = None,
+        ctx: ResolvedContext | None = None,
     ) -> DictationResult:
         """Run the text half of the pipeline and insert the result.
 
@@ -154,169 +168,223 @@ class DictationPipeline:
         scratchpad note), so consulting it would steer polish off a field
         the text never touches.
         """
-        ctx = self.router.resolve() if self.router is not None else ResolvedContext()
-        app_id = ctx.app_id if sink_override is None else ""
-        app_name = ctx.app_name if sink_override is None else ""
-        # A style router is absent for most users. Review and scoped learning
-        # need their own best-effort origin, independent of per-app styles.
-        needs_origin = self.on_dictation is not None or (
-            self.corrections is not None and self.corrections.path.is_file()
-        )
-
-        field_context = None
-        if (
-            self.field_text is not None
-            and self.polisher.level != "none"
-            and sink_override is None
-        ):
-            # Best-effort, consulted once per utterance right alongside the
-            # router above (see `FieldTextProvider.current`'s never-raises
-            # contract). Skipped entirely at cleanup_level="none": that
-            # level never calls the LLM at all (see `TranscriptPolisher.
-            # polish`), so there is nothing for a context block to feed and
-            # reading the focused field would be pure overhead. Also skipped
-            # whenever `sink_override` is set (the scratchpad dictate-to-pad
-            # hotkey, see this method's docstring): the frontmost field is
-            # NOT where this utterance's text is about to land, so its
-            # existing text is irrelevant to -- and would actively mis-steer
-            # -- the polish prompt's "continue this field" instructions.
-            field_context = self.field_text.current()
-
+        supplied_context = ctx is not None
+        if ctx is None:
+            ctx = self.router.resolve() if self.router is not None else ResolvedContext()
+        level = ctx.cleanup_level or self.polisher.level
+        if self.polisher.level == "literal":
+            level = "literal"
+        cleanup = level not in ("none", "literal")
+        vocabulary = ctx.vocabulary if sink_override is None else ()
+        deadline = self.polisher.deadline()
+        # Automatic mode folds the final rewrite into one general-model request.
+        # Manual mode retains its existing separate post-personalization transform.
+        automatic = isinstance(self.polisher.chat_client, AutomaticPolishClient)
         polish = self.polisher.polish(
-            rough, style=ctx.style, field_context=field_context,
+            rough,
+            style=ctx.style,
+            level=level,
+            field_provider=self.field_text if sink_override is None else None,
             language=getattr(self.transcriber, "language", None),
+            protected_terms=vocabulary,
+            translation_target=self.translation_target,
+            transform_prompt=(self.auto_transform_prompt or "") if automatic else "",
+            deadline=deadline,
         )
-        text, dict_counts = enforce_dictionary_detailed(
-            polish.polished, self.store.dictionary_terms()
-        )
-        dict_count = sum(dict_counts.values())
-        text, snippet_count = expand_snippets(text, self.store.snippets())
-        text, actions = apply_dictation_commands(text)
-        code_count = 0
-        if self.polisher.level != "none":
-            # Skipped at cleanup_level="none": that level is a full verbatim
-            # bypass (see TranscriptPolisher.polish), so spoken code-syntax
-            # phrases are left as literally spoken rather than converted.
-            text, code_count = apply_spoken_code_syntax(text)
-        text, dictionary_additions = extract_dictionary_additions(text)
-
         result = DictationResult(
             rough=rough,
             cleaned=polish.cleaned,
             polished=polish.polished,
-            final=text,
-            actions=actions,
+            final=polish.polished,
             used_llm=polish.used_llm,
+            route=polish.route,
             warnings=list(polish.warnings),
             duration_s=duration_s,
-            app_id=app_id,
-            app_name=app_name,
+            app_id=ctx.app_id if sink_override is None else "",
+            app_name=ctx.app_name if sink_override is None else "",
         )
-        for term in dictionary_additions:
-            if self.store.add_dictionary_term(term):
-                result.warnings.append(f"added '{term}' to dictionary")
-            else:
-                result.warnings.append(f"'{term}' already in dictionary")
 
-        if (
-            self.auto_transform_prompt
-            and text
-            and self.polisher.chat_client is not None
-            and self.polisher.level != "none"
-        ):
-            # Runs after every personalization step (dictionary/snippets/
-            # dictation commands/spoken code syntax) and right before
-            # insertion -- so it sees exactly what would otherwise have been
-            # typed/pasted. `cleanup_level="none"` is a full verbatim bypass
-            # (see TranscriptPolisher.polish) and is honored here too: no
-            # chat client means there's nothing to run it through, and
-            # "none" means the user asked for hands-off output.
-            try:
-                from local_flow.transforms.registry import apply_transform
+        # A supplied context belongs to the original destination. Never
+        # switch its corrections to an unrelated app during a slow rewrite.
+        if not supplied_context and sink_override is None and self.frontmost is not None:
+            if self.on_dictation is not None or (
+                self.corrections is not None and self.corrections.path.is_file()
+            ):
+                try:
+                    origin = self.frontmost.current()
+                    result.app_id, result.app_name = origin.app_id, origin.title
+                except Exception:
+                    result.app_id, result.app_name = "", ""
 
-                transformed = apply_transform(
-                    self.polisher.chat_client, self.auto_transform_prompt, text
-                )
-                # Same guard as TranscriptPolisher's `if polished:`: an empty
-                # completion must not silently discard the whole utterance --
-                # keep the untransformed text and say why.
-                if transformed.strip():
-                    text = transformed
-                    result.final = text
-                else:
-                    result.warnings.append(
-                        "auto-transform returned no text; keeping the untransformed text"
-                    )
-            except LMStudioError as exc:
-                # Degrade, don't block: the original (pre-transform) text
-                # still gets inserted, with a warning explaining why.
-                result.warnings.append(f"auto-transform skipped: {exc.message}")
+        dict_counts: dict[str, int] = {}
+        replacements = 0
+        private = False
+        if level != "literal":
+            dict_counts, replacements, private = self._personalize(
+                result, vocabulary, cleanup, deadline
+            )
 
-        # Polish may take time while the user switches apps. Scope corrections
-        # to the current insertion destination rather than the earlier style
-        # context; never substitute another app's rule when lookup fails.
-        if sink_override is None and self.frontmost is not None and needs_origin:
-            try:
-                origin = self.frontmost.current()
-                app_id, app_name = origin.app_id, origin.title
-            except Exception:
-                app_id, app_name = "", ""
-            result.app_id, result.app_name = app_id, app_name
-
-        # Learned replacements are literal output, after command extraction and
-        # transforms: a replacement containing "press enter" must not send keys.
-        if text and self.corrections is not None and self.polisher.level != "none":
-            try:
-                text, result.corrections_applied = self.corrections.apply(text, app_id=app_id)
-                result.final = text
-            except (ConfigError, OSError) as exc:
-                result.warnings.append(f"learned corrections unavailable: {exc}")
-
+        _stage(on_stage, "polish")
         sink = sink_override if sink_override is not None else (ctx.sink or self.sink)
-        if text or actions:
-            if text:
-                sink.insert(text)
-                result.inserted = True
-                self.last_transcript = text
-                # Review is transient and must not depend on history being on,
-                # or on later disk writes succeeding after the insertion.
-                if self.on_dictation is not None and sink_override is None:
-                    try:
-                        self.on_dictation(result)
-                    except Exception:
-                        result.warnings.append("Teach Me Once review could not be updated")
-            for action in actions:
-                sink.press_key(action)
-            result.inserted = True
+        self._deliver(result, sink, can_insert, review=sink_override is None, private=private)
+        _stage(on_stage, "insertion")
 
-        if dict_counts and self.store is not None:
+        if dict_counts:
             self.store.record_term_uses(dict_counts)
 
-        if rough and self.history is not None:
-            # A chat client was configured (so the user expects LLM polish)
-            # but it was never actually used -- either it raised/was
-            # unreachable, or something else skipped it. At
-            # cleanup_level="none" the client is never invoked by design
-            # (see TranscriptPolisher.polish), so that case is excluded:
-            # skipping the LLM there isn't a failure, it's the whole point.
-            failed = (
-                self.polisher.chat_client is not None
-                and not result.used_llm
-                and self.polisher.level != "none"
-            )
+        if rough and self.history is not None and not private:
             self.history.append_new(
                 rough=rough,
                 final=result.final,
                 used_llm=result.used_llm,
                 app=ctx.app_id,
                 duration_s=duration_s,
-                replacements=dict_count + snippet_count + code_count + result.corrections_applied,
-                failed=failed,
+                replacements=replacements,
+                failed=not result.used_llm and polish.route == RULES_FALLBACK,
             )
-
         return result
 
-    def run_command(self, instruction: str, target_text: str | None = None) -> str:
+    def _personalize(
+        self,
+        result: DictationResult,
+        vocabulary: tuple[str, ...],
+        cleanup: bool,
+        deadline: float | None,
+    ) -> tuple[dict[str, int], int, bool]:
+        """Parse spoken actions before inserting any literal user data."""
+        text, counts = enforce_dictionary_detailed(result.polished, self.store.dictionary_terms())
+        text, _ = enforce_dictionary(text, vocabulary)
+        text, actions = apply_dictation_commands(text)
+        if actions and actions != apply_dictation_commands(result.rough)[1]:
+            result.warnings.append("Skipped a key command missing from the original dictation.")
+        else:
+            result.actions = actions
+
+        replacements = sum(counts.values())
+        if cleanup:
+            text, code_count = apply_spoken_code_syntax(text)
+            replacements += code_count
+        text, additions = extract_dictionary_additions(text)
+        for term in additions:
+            if self.store.add_dictionary_term(term):
+                result.warnings.append(f"added '{term}' to dictionary")
+            else:
+                result.warnings.append(f"'{term}' already in dictionary")
+
+        # Only a spoken trigger may read the clipboard. Do this after all
+        # command parsing and never pass an expansion to either model call.
+        snippets = self.store.snippets()
+        matches = snippet_matches(text, snippets)
+        if matches:
+            spoken = snippet_matches(result.rough, snippets)
+            triggers = [key for _, _, key in matches]
+            if triggers == [key for _, _, key in spoken]:
+                text, count = expand_snippets(text, snippets, self.snippet_variables)
+                replacements += count
+                private = any("{clipboard}" in snippets[key] for key in triggers)
+                if private:
+                    result.final = text
+                    return counts, replacements, True
+            else:
+                result.warnings.append("Skipped a snippet missing from the original dictation.")
+
+        if text and cleanup:
+            if not matches:
+                text = self._transform(text, result, deadline)
+            # Learned replacements must remain literal, even if they
+            # contain command phrases or snippet triggers.
+            if self.corrections is not None:
+                try:
+                    text, result.corrections_applied = self.corrections.apply(
+                        text, app_id=result.app_id
+                    )
+                    replacements += result.corrections_applied
+                except (ConfigError, OSError) as exc:
+                    result.warnings.append(f"learned corrections unavailable: {exc}")
+        result.final = text
+        return counts, replacements, False
+
+    def _transform(
+        self, text: str, result: DictationResult, deadline: float | None
+    ) -> str:
+        client = self.polisher.chat_client
+        prompt = self.auto_transform_prompt
+        if (
+            not prompt
+            or client is None
+            or isinstance(client, AutomaticPolishClient)
+            or self.translation_target
+            or not result.used_llm
+        ):
+            return text
+        from local_flow.transforms.registry import apply_transform
+
+        try:
+            transformed = self.polisher.within_deadline(
+                lambda: apply_transform(client, prompt, text), deadline
+            )
+            if transformed.strip():
+                return transformed
+            result.warnings.append(
+                "auto-transform returned no text; keeping the untransformed text"
+            )
+        except LMStudioError as exc:
+            result.warnings.append(f"auto-transform skipped: {exc.message}")
+        return text
+
+    def _deliver(
+        self,
+        result: DictationResult,
+        sink: TextSink,
+        can_insert: Callable[[], bool] | None,
+        *,
+        review: bool,
+        private: bool,
+    ) -> None:
+        def allowed() -> bool:
+            try:
+                return can_insert is None or can_insert()
+            except Exception:
+                return False
+
+        if result.final:
+            if not allowed():
+                result.delivery = "held"
+            else:
+                sink.insert(result.final)
+                if (
+                    sink.name == "clipboard-only"
+                    or getattr(sink, "last_used", None) == "clipboard-only"
+                ):
+                    result.delivery = "copied"
+                else:
+                    result.inserted = True
+                    # An implicit follow-up command must never send the
+                    # clipboard to the writing model as its fallback target.
+                    self.last_transcript = "" if private else result.final
+
+            # Notify before any more side effects so a failed key or disk
+            # write cannot hide the latest recoverable text.
+            if self.on_dictation is not None and review:
+                try:
+                    self.on_dictation(result)
+                except Exception:
+                    result.warnings.append("Teach Me Once review could not be updated")
+        if result.delivery != "inserted":
+            return
+        for action in result.actions:
+            if not allowed() or sink.name == "clipboard-only":
+                if not result.inserted:
+                    result.delivery = "held"
+                result.warnings.append("Skipped a key because the destination was unavailable.")
+                break
+            sink.press_key(action)
+            result.inserted = True
+
+    def run_command(
+        self, instruction: str, target_text: str | None = None, *,
+        can_insert: Callable[[], bool] | None = None,
+    ) -> str:
         """Command mode: transform target (or last transcript) and insert it."""
         if self.command_mode is None:
             raise ValueError("Command mode is not configured for this pipeline.")
@@ -326,6 +394,6 @@ class DictationPipeline:
             last_transcript=self.last_transcript,
         )
         transformed, _dict_count = enforce_dictionary(transformed, self.store.dictionary_terms())
-        if transformed:
+        if transformed and (can_insert is None or can_insert()):
             self.sink.insert(transformed)
         return transformed

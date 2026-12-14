@@ -83,38 +83,50 @@ def segment_stream(
     frame_ms: int = 30,
     silence_ms: int = 600,
     min_speech_ms: int = 90,
+    *,
+    adaptive: bool = False,
 ) -> Iterator[bytes]:
     """Group a stream of fixed-size frames into speech segments.
 
     A segment opens on the first speech frame and closes after ``silence_ms``
     of continuous non-speech. Segments shorter than ``min_speech_ms`` of
     speech are dropped as noise blips. Works on any frame iterable, so it is
-    fully testable without a microphone.
+    fully testable without a microphone. With adaptive pauses, fluent speech
+    ends after 360 ms. A hesitation followed by more speech raises the wait
+    to twice the longest such pause in this utterance, capped by silence_ms.
+    An explicitly shorter threshold still wins.
     """
     max_silence_frames = max(1, silence_ms // frame_ms)
     min_speech_frames = max(1, min_speech_ms // frame_ms)
+    initial_wait = (
+        min(max_silence_frames, math.ceil(360 / frame_ms)) if adaptive else max_silence_frames
+    )
+    wait_frames = initial_wait
 
     buffer: list[bytes] = []
     speech_frames = 0
     silence_run = 0
 
     def finish() -> bytes | None:
-        nonlocal buffer, speech_frames, silence_run
+        nonlocal buffer, speech_frames, silence_run, wait_frames
         segment = b"".join(buffer)
         keep = speech_frames >= min_speech_frames
         buffer, speech_frames, silence_run = [], 0, 0
+        wait_frames = initial_wait
         return segment if keep else None
 
     for frame in frames:
         speaking = vad.is_speech(frame, sample_rate)
         if speaking:
+            if adaptive and silence_run:
+                wait_frames = min(max_silence_frames, max(wait_frames, 2 * silence_run))
             buffer.append(frame)
             speech_frames += 1
             silence_run = 0
         elif buffer:
             buffer.append(frame)
             silence_run += 1
-            if silence_run >= max_silence_frames:
+            if silence_run >= wait_frames:
                 segment = finish()
                 if segment is not None:
                     yield segment
@@ -131,6 +143,8 @@ def split_segments(
     frame_ms: int = 30,
     silence_ms: int = 600,
     min_speech_ms: int = 90,
+    *,
+    adaptive: bool = False,
 ) -> list[bytes]:
     """Split a complete PCM buffer into speech segments using ``segment_stream``."""
     frame_bytes = int(sample_rate * frame_ms / 1000) * 2
@@ -143,5 +157,6 @@ def split_segments(
             frame_ms=frame_ms,
             silence_ms=silence_ms,
             min_speech_ms=min_speech_ms,
+            adaptive=adaptive,
         )
     )

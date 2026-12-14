@@ -34,6 +34,7 @@ struct SettingsRootView: View {
                 case .writing: WritingSettingsView(store: store)
                 case .appearance: AppearanceSettingsView(store: store)
                 case .personalization: PersonalizationSettingsView(store: store)
+                case .appModes: AppModesSettingsView(store: store)
                 case .advanced: AdvancedSettingsView(store: store)
                 }
             }

@@ -157,7 +157,7 @@ class SettingsWindowController(NSObject):
             y,
             "Polish",
             "polish_backend",
-            _popup(["lmstudio", "rules"], NSMakeRect(180, y, 505, 28)),
+            _popup(["lmstudio", "rules", "auto"], NSMakeRect(180, y, 505, 28)),
         )
         y -= 34
         self.lm_model = NSComboBox.alloc().initWithFrame_(NSMakeRect(180, y, 400, 26))

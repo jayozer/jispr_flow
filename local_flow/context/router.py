@@ -24,6 +24,8 @@ class ResolvedContext:
     style: str | None = None  # None -> polisher default
     sink: TextSink | None = None  # None -> pipeline default sink
     app_name: str = ""
+    cleanup_level: str | None = None
+    vocabulary: tuple[str, ...] = ()
 
 
 class ContextRouter:
@@ -54,7 +56,9 @@ class ContextRouter:
                 )
 
     def resolve(self) -> ResolvedContext:
-        info = self.provider.current()
+        return self.resolve_for(self.provider.current())
+
+    def resolve_for(self, info) -> ResolvedContext:
         rule = match_app_rule(self.rules, info.app_id, info.title)
         if rule is None:
             return ResolvedContext(app_id=info.app_id, app_name=info.title)

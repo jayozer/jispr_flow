@@ -10,9 +10,79 @@ that path.
 
 from __future__ import annotations
 
+import threading
+from collections.abc import Callable
 from typing import Protocol
 
 from local_flow.asr.base import Transcriber
+
+
+class CoalescingPreview:
+    """Display provisional push-to-talk text on the existing processing worker.
+
+    Capture only updates a bounded window. At most one callback is queued
+    while recognition is busy, and it snapshots the latest audio when it runs.
+    The final decode always uses the independent full recording.
+    """
+
+    def __init__(
+        self,
+        transcriber: Transcriber,
+        sample_rate: int,
+        callback: Callable[[str], None],
+        *,
+        submit: Callable[[Callable[[], None]], None],
+        interval_ms: int = 600,
+        window_s: float = 8.0,
+    ) -> None:
+        self._transcriber = transcriber
+        self._sample_rate = sample_rate
+        self._callback = callback
+        self._submit = submit
+        self._interval = max(1, sample_rate * interval_ms // 1000) * 2
+        self._window = max(1, int(sample_rate * window_s)) * 2
+        self._buffer = bytearray()
+        self._new = 0
+        self._queued = False
+        self._closed = False
+        self._lock = threading.Lock()
+        self._delivery = threading.RLock()
+
+    def feed(self, frame: bytes) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._buffer.extend(frame)
+            if len(self._buffer) > self._window:
+                del self._buffer[:-self._window]
+            self._new += len(frame)
+            if self._queued or self._new < self._interval:
+                return
+            self._queued = True
+        self._submit(self._decode)
+
+    def _decode(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            pcm = bytes(self._buffer)
+            self._queued = False
+            self._new = 0
+        try:
+            text = self._transcriber.transcribe(pcm, self._sample_rate).strip()
+        except Exception:
+            # The ordinary release path handles any persistent model failure.
+            return
+        if text:
+            with self._delivery:
+                if not self._closed:
+                    self._callback(text)
+
+    def close(self) -> None:
+        """Discard pending audio and suppress drafts even during a decode."""
+        with self._delivery, self._lock:
+            self._closed = True
+            self._buffer.clear()
 
 
 class TranscriberStream(Protocol):

@@ -1,11 +1,16 @@
 import AppKit
+import AVFoundation
 import SwiftUI
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var handledInitialActivation = false
+    // Hosted tests render views with fake stores. Don't open the microphone,
+    // launch the real Python host, or touch first-run settings while testing.
+    private let isTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        guard !isTesting else { return }
         NSApp.setActivationPolicy(.accessory)
         AppStore.shared.launch()
     }
@@ -15,11 +20,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        guard !isTesting else { return }
         AppStore.shared.applicationWillTerminate()
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        AppStore.shared.refreshPermissions()
+        if !isTesting { AppStore.shared.refreshPermissions() }
         guard !handledInitialActivation else { return }
         handledInitialActivation = true
         AppStore.shared.requestPrimaryWindow()
@@ -38,6 +44,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct JiSprApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var store = AppStore.shared
+
+    init() {
+        // Launch this bundle through Launch Services so the checks reflect
+        // JiSpr's own permissions. Do not start the engine or request access.
+        guard CommandLine.arguments.contains("--check-permissions") else { return }
+        let permissions = AppStore.shared
+        let microphone: String
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: microphone = "granted"
+        case .denied: microphone = "denied"
+        case .restricted: microphone = "restricted"
+        case .notDetermined: microphone = "not requested"
+        @unknown default: microphone = "unknown"
+        }
+        print("Microphone: \(microphone)")
+        print("Accessibility: \(permissions.accessibilityGranted ? "granted" : "not granted")")
+        print("Input Monitoring: \(permissions.inputMonitoringGranted ? "granted" : "not granted")")
+        exit(EXIT_SUCCESS)
+    }
 
     var body: some Scene {
         MenuBarExtra {
@@ -100,12 +125,14 @@ private struct MenuBarLabel: View {
     }
 
     private func openSettings() {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
         UserDefaults.standard.set(true, forKey: "hasOpenedJiSprSettings")
         openWindow(id: "settings")
         NSApp.activate(ignoringOtherApps: true)
     }
 
     private func openSetup() {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
         openWindow(id: "guided-setup")
         NSApp.activate(ignoringOtherApps: true)
     }

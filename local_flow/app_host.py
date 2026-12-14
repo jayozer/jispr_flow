@@ -16,14 +16,17 @@ from dataclasses import asdict, fields
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Protocol
 
-from local_flow.config import Config
+from local_flow.config import VALID_CLEANUP_LEVELS, VALID_POLISH_BACKENDS, Config
+from local_flow.context.profiles import AppProfile, AppProfiles
 from local_flow.errors import ConfigError, LocalFlowError
+from local_flow.insertion.recall import Focus, Recall
 from local_flow.personalization.corrections import (
     CorrectionChange,
     CorrectionStore,
     suggest_corrections,
 )
 from local_flow.personalization.review import MAX_REVIEW_CHARS, DictationReviews
+from local_flow.settings.comparison import VoiceComparison
 from local_flow.settings.controller import ASR_PRESETS, SettingsController
 from local_flow.settings.service import SETTINGS_FIELDS, is_settings_editable
 from local_flow.settings.setup import GuidedSetup
@@ -41,11 +44,11 @@ SETTING_OPTIONS: dict[str, list[str]] = {
     "mouse_mode": ["hold", "toggle"],
     "mouse_enter_button": ["", "middle", "x1", "x2"],
     "asr_profile": ["accuracy", "fast", "custom"],
-    "asr_backend": ["mlx-parakeet", "mlx-whisper", "faster-whisper"],
+    "asr_backend": ["mlx-parakeet", "mlx-whisper", "faster-whisper", "apple-dictation"],
     "asr_device": ["auto", "cpu", "cuda"],
     "asr_compute_type": ["int8", "float16", "float32"],
-    "polish_backend": ["lmstudio", "rules"],
-    "cleanup_level": ["none", "light", "medium", "high"],
+    "polish_backend": list(VALID_POLISH_BACKENDS),
+    "cleanup_level": list(VALID_CLEANUP_LEVELS),
     "insert_method": ["auto", "paste", "type", "clipboard"],
     "streaming": ["off", "sentence", "live-preview"],
     "pill_style": ["compact", "expanded"],
@@ -91,6 +94,7 @@ class JSONLReporter(StatusReporter):
         state_callback: Callable[[State], None] | None = None,
         dictation_callback: Callable[[DictationResult], None] | None = None,
     ) -> None:
+        self.recall = Recall()
         self._writer = writer
         self._state_callback = state_callback
         self._dictation_callback = dictation_callback
@@ -103,6 +107,17 @@ class JSONLReporter(StatusReporter):
         if self._state_callback is not None:
             self._state_callback(state)
         self._writer.send("state", state=state, detail=detail)
+
+    def processing(self, elapsed: float) -> None:
+        if self._state_callback is not None:
+            self._state_callback("processing")
+        self._writer.send("state", state="processing", detail="", release_elapsed_ms=elapsed)
+
+    def timing(self, durations: Mapping[str, float | str]) -> None:
+        self._writer.send("timing", timing=durations)
+
+    def remember(self, result: DictationResult, focus: Focus) -> None:
+        self.recall.remember(result, focus)
 
     def audio_level(self, level: float) -> None:
         self._writer.send("audio_level", level=max(0.0, min(float(level), 1.0)))
@@ -173,6 +188,12 @@ class RuntimeSession:
             self.reporter.notify("idle")
         return stopped
 
+    def close(self) -> None:
+        for resource in (self._deps.pipeline.transcriber, self._deps.pipeline.polisher.chat_client):
+            close = getattr(resource, "close", None)
+            if close is not None:
+                close()
+
     def set_style(self, name: str) -> None:
         self._deps.pipeline.polisher.style = name
 
@@ -203,6 +224,9 @@ class AppHost:
         self.state: State = "idle"
         self.setup = GuidedSetup(
             self.controller, self._publish_download, manager_factory=model_manager_factory
+        )
+        self.comparison = VoiceComparison(
+            lambda update: self.writer.send("comparison", comparison=update)
         )
         self.reviews = DictationReviews()
         self._undo_changes: OrderedDict[str, tuple[Path, CorrectionChange]] = OrderedDict()
@@ -258,6 +282,11 @@ class AppHost:
             corrections = [asdict(rule) for rule in CorrectionStore(config.data_dir).list_rules()]
         except (ConfigError, OSError) as exc:
             corrections, corrections_error = [], str(exc)
+        profiles_error = None
+        try:
+            profiles = [asdict(item) for item in AppProfiles(config.data_dir).load()]
+        except ConfigError as exc:
+            profiles, profiles_error = [], str(exc)
         settings: dict[str, object] = {}
         for field in fields(config):
             name = field.name
@@ -281,6 +310,8 @@ class AppHost:
             "transforms": view_model.transforms,
             "dictionary": view_model.dictionary_entries,
             "aliases": view_model.aliases,
+            "app_profiles": profiles,
+            "app_profiles_error": profiles_error,
             "corrections": corrections,
             "corrections_error": corrections_error,
         }
@@ -323,13 +354,19 @@ class AppHost:
             raise ValueError(f"payload.{name} must be a non-empty string")
         return value
 
+    def _release_session(self) -> None:
+        close = getattr(self.session, "close", None)
+        if close is not None:
+            close()
+        self.session = None
+
     def _reload_session(self, *, start: bool) -> dict[str, object]:
         stopped = True
         if self.session is not None:
             stopped = self.session.stop()
             if not stopped:
                 return {"running": self.session.running, "stopped": False}
-        self.session = None
+        self._release_session()
         if start:
             self._ensure_session().start()
         return {"running": bool(self.session and self.session.running), "stopped": stopped}
@@ -345,7 +382,47 @@ class AppHost:
             raise ValueError("command must be a string")
         payload = self._payload(message)
 
-        if command == "setup_catalog":
+        if command in ("start", "reload", "setup_apply") and self.comparison.active:
+            raise ConfigError("Finish comparing models and close the comparison first.")
+
+        if command == "compare_start":
+            if self.state in ("processing", "preview", "recording"):
+                raise ConfigError("Finish or pause dictation before recording a sample.")
+            if self.session is not None:
+                if not self.session.stop():
+                    raise ConfigError("Wait for the current dictation to finish.")
+                self._release_session()
+                self.writer.send("runtime", running=False)
+            self.comparison.start(self.controller.service.load().config)
+            self._reply(request_id)
+        elif command == "compare_stop":
+            self._reply(request_id, {"count": self.comparison.stop()})
+        elif command == "compare_reset":
+            self.comparison.reset(on_ready=lambda: self._reply(request_id))
+        elif command == "compare_run":
+            self.comparison.run(
+                self.controller.service.load().config, self.setup.manager(),
+                payload.get("model_ids"), self._required_string(payload, "language"),
+                self._required_string(payload, "job_id"),
+            )
+            self._reply(request_id)
+        elif command in ("app_profile_save", "app_profile_remove"):
+            model = self.controller.load()
+            app_id = self._required_string(payload, "app_id").strip()
+            profile = AppProfile.parse(payload) if command == "app_profile_save" else None
+            if profile and profile.style and profile.style not in model.styles:
+                raise ConfigError("Select an existing writing style.")
+            AppProfiles(model.snapshot.config.data_dir).update(app_id, profile)
+            self.emit_snapshot()
+            self._reply(request_id)
+        elif command in ("paste_last", "copy_last", "restore_raw", "undo_last"):
+            if self.state in ("recording", "preview", "processing"):
+                raise ConfigError("Wait until the current dictation has finished.")
+            detail = self.reporter.recall.perform(
+                command, self.controller.service.load().config.preserve_clipboard
+            )
+            self._reply(request_id, {"message": detail})
+        elif command == "setup_catalog":
             self._reply(request_id, self.setup.catalog())
         elif command == "model_download":
             progress = self.setup.manager().start(self._required_string(payload, "model_id"))
@@ -363,7 +440,7 @@ class AppHost:
             )
             if self.session is not None and not self.session.stop():
                 raise ConfigError("The engine did not stop. Model settings were left unchanged.")
-            self.session = None
+            self._release_session()
             self.writer.send("runtime", running=False)
             self.controller.save(changes)
             self.reporter.notify(
@@ -442,7 +519,8 @@ class AppHost:
                 raise ValueError("payload.changes must be a JSON object")
             self.controller.save(changes)
             self.emit_snapshot()
-            self._reply(request_id, {"requires_restart": bool(changes)})
+            appearance = {"floating_pill", "pill_style", "pill_position"}
+            self._reply(request_id, {"requires_restart": bool(set(changes) - appearance)})
         elif command == "refresh_models":
             models, status = self.controller.refresh_models()
             self._reply(request_id, {"models": models, "status": status})
@@ -516,6 +594,9 @@ class AppHost:
             return self._run_commands()
         finally:
             self.setup.close()
+            self.comparison.reset()
+            if self.session is not None and not self.session.running:
+                self._release_session()
 
     def _run_commands(self) -> int:
         self.writer.send("ready", protocol=PROTOCOL_VERSION)

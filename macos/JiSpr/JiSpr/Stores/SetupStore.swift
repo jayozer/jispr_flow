@@ -4,11 +4,42 @@ import Observation
 @MainActor
 @Observable
 final class SetupStore {
+    let comparison: VoiceComparisonStore
+    private var processingStart: TimeInterval?
+    private var elapsedAtProcessing: Double?
+    private var fieldUpdatedAt: TimeInterval?
+    var practiceArrivalMS: Double? {
+        guard canFinish, let processingStart, let fieldUpdatedAt, fieldUpdatedAt >= processingStart else {
+            return nil
+        }
+        return (fieldUpdatedAt - processingStart) * 1000 + (elapsedAtProcessing ?? 0)
+    }
+    var practiceTimingLabel: String {
+        elapsedAtProcessing == nil ? "Processing to text" : "Release to text"
+    }
+    var comparableModels: [SetupSpeechModel] {
+        catalog?.models.filter { $0.isReady && $0.languages.contains(language) } ?? []
+    }
+
+    func markProcessing(elapsedMS: Double?, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard phase == .practice, practiceStarted, practiceSawRecording else { return }
+        processingStart = now
+        elapsedAtProcessing = elapsedMS.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+        fieldUpdatedAt = nil
+    }
+
+    private func resetTiming() {
+        processingStart = nil
+        fieldUpdatedAt = nil
+        elapsedAtProcessing = nil
+    }
+
     private(set) var phase: SetupPhase = .welcome
     private(set) var catalog: SetupCatalog?
     private(set) var selectedModelID: String?
     private(set) var language = "en"
     private(set) var polishBackend = "rules"
+    private(set) var supportsAutomaticPolish = false
     private(set) var download: DownloadProgress?
     private(set) var errorMessage: String?
     private(set) var languageNotice: String?
@@ -63,6 +94,7 @@ final class SetupStore {
 
     init(sendCommand: @escaping (String, [String: Any]) -> String) {
         self.sendCommand = sendCommand
+        comparison = VoiceComparisonStore(send: sendCommand)
     }
 
     var selectedModel: SetupSpeechModel? { catalog?.models.first { $0.id == selectedModelID } }
@@ -121,6 +153,7 @@ final class SetupStore {
     }
 
     func endSession() {
+        comparison.endSession()
         session += 1
         retiredRequests.formUnion(pending.keys)
         pending.removeAll()
@@ -171,9 +204,28 @@ final class SetupStore {
     }
 
     func setPolishBackend(_ value: String) {
-        guard !isApplying, value == "rules" || value == "lmstudio" else { return }
+        guard !isApplying, value == "rules" || value == "lmstudio"
+            || (value == "auto" && supportsAutomaticPolish) else { return }
         polishBackend = value
         editedFields.insert("polish")
+        resetPractice()
+    }
+
+    func updatePolishOptions(_ values: [String]) {
+        supportsAutomaticPolish = values.contains("auto")
+        // The setup window can survive a switch to an older engine. Retire an
+        // unsupported draft and let the next catalog supply its saved choice.
+        if !supportsAutomaticPolish && polishBackend == "auto" {
+            savedPolishBackend(catalog?.polishBackend == "lmstudio" ? "lmstudio" : "rules")
+        }
+    }
+
+    // Setup can outlive the Settings window. A later explicit save there
+    // supersedes a previous setup choice when applying a new speech model.
+    func savedPolishBackend(_ value: String) {
+        editedFields.remove("polish")
+        guard polishBackend != value else { return }
+        polishBackend = value
         resetPractice()
     }
 
@@ -283,6 +335,7 @@ final class SetupStore {
             practiceStartPending = state == .offline
         }
         if phase == .practice, practiceStarted, state == .recording, engineState != .recording {
+            resetTiming()
             practiceSawRecording = true
             practiceBaseline = practiceText
             practiceRecordID = nil
@@ -293,7 +346,11 @@ final class SetupStore {
         self.audioLevel = audioLevel.isFinite ? min(1, max(0, audioLevel)) : 0
     }
 
-    func setPracticeText(_ text: String) { practiceText = text }
+    func setPracticeText(_ text: String, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard practiceText != text else { return }
+        practiceText = text
+        if processingStart != nil { fieldUpdatedAt = now }
+    }
 
     func receivePracticeDictation(id: String, text: String, appID: String? = nil) {
         guard isOnline, phase == .practice, practiceStarted, practiceSawRecording,
@@ -316,12 +373,14 @@ final class SetupStore {
     }
 
     func onWindowClosed() {
+        comparison.reset(close: true)
         resetPractice()
         cancelActiveDownload()
     }
 
     @discardableResult
     func receiveReply(id: String, result: [String: JSONValue]?) -> Bool {
+        if comparison.receiveReply(id: id, result: result) { return true }
         if retiredRequests.remove(id) != nil { return true }
         guard let request = pending.removeValue(forKey: id) else { return false }
         guard request.session == session, isOnline else { return true }
@@ -351,6 +410,7 @@ final class SetupStore {
                 let value = try JSONDecoder().decode(ApplyReply.self, from: data)
                 guard value.applied, selection == currentSelection else { return true }
                 appliedSelection = selection
+                editedFields.remove("polish")
                 resetPractice()
                 phase = .permissions
             }
@@ -364,6 +424,7 @@ final class SetupStore {
 
     @discardableResult
     func receiveError(id: String, message: String) -> Bool {
+        if comparison.receiveReply(id: id, result: nil, error: message) { return true }
         if retiredRequests.remove(id) != nil { return true }
         guard let request = pending.removeValue(forKey: id) else { return false }
         guard request.session == session, isOnline else { return true }
@@ -383,6 +444,10 @@ final class SetupStore {
 
     private func applyCatalog(_ value: SetupCatalog) {
         catalog = value
+        if value.polishBackend == "auto" { supportsAutomaticPolish = true }
+        if !editedFields.contains("polish"), !isApplying {
+            polishBackend = value.polishBackend ?? "rules"
+        }
         if !initializedSelection {
             if !editedFields.contains("model") {
                 selectedModelID = value.currentModelID
@@ -390,7 +455,6 @@ final class SetupStore {
                     ?? value.models.first(where: \.available)?.id
             }
             if !editedFields.contains("language") { language = value.currentLanguage }
-            if !editedFields.contains("polish") { polishBackend = value.polishBackend ?? "rules" }
             initializedSelection = true
             normalizeLanguage()
         }
@@ -432,6 +496,7 @@ final class SetupStore {
     }
 
     private func resetPractice() {
+        resetTiming()
         practiceStarted = false
         practiceStartPending = false
         practiceSawRecording = false

@@ -1,13 +1,13 @@
 """Peak (gain) normalization for 16-bit PCM audio.
 
-Pure stdlib (``array`` only, no numpy) -- used to boost quiet/whispered
-dictation before ASR when ``vad_preset="whisper"`` (see
-``local_flow.app._handle_utterance``).
+Peak scanning uses NumPy when an ASR backend has already loaded it. The
+stdlib path keeps audio utilities usable without an optional ASR dependency.
 """
 
 from __future__ import annotations
 
 import array
+import sys
 
 _INT16_MIN = -32768
 _INT16_MAX = 32767
@@ -20,9 +20,19 @@ def peak_amplitude(pcm: bytes) -> int:
     voice activity detection: it has no frame threshold or minimum duration.
     """
     usable = len(pcm) // 2 * 2
+    if not usable:
+        return 0
+    # Avoid charging the first short dictation for a cold NumPy import.
+    np = sys.modules.get("numpy")
+    if np is not None and hasattr(np, "frombuffer"):
+        data = np.frombuffer(pcm, dtype="<i2", count=usable // 2)
+        # Negate after conversion so -32768 cannot overflow an int16.
+        return max(int(data.max()), -int(data.min()))
     samples = array.array("h")
     samples.frombytes(pcm[:usable])
-    return max((abs(sample) for sample in samples), default=0)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return max(map(abs, samples))
 
 
 def normalize_peak(

@@ -74,7 +74,7 @@ CATALOG = (
     ModelSpec(
         id="parakeet-v3",
         name="Parakeet v3",
-        description="Fast multilingual dictation on Apple Silicon; requires FFmpeg.",
+        description="Multilingual dictation on Apple Silicon with optional vocabulary hints.",
         backend="mlx-parakeet",
         repo_id="mlx-community/parakeet-tdt-0.6b-v3",
         revision="ed2b7e8c15f9aaa0b5772e2efb986255eaef7e15",
@@ -82,7 +82,6 @@ CATALOG = (
         size_hint="2.5 GB",
         module="parakeet_mlx",
         apple_silicon=True,
-        requires_ffmpeg=True,
         files=(
             ModelFile(
                 "config.json", 244093, "4f469c2e92c981861f7ce6bcd940e608401d931e", "git-sha1"
@@ -91,6 +90,28 @@ CATALOG = (
                 "model.safetensors",
                 2508288736,
                 "05e01c7f396c298cf7d23f61da7b504adeab698f0aaeafd9c82d198625464592",
+            ),
+        ),
+    ),
+    ModelSpec(
+        id="parakeet-ultra",
+        name="Parakeet Ultra · Experimental",
+        description="Community MLX conversion of Moondream’s Parakeet Ultra by ramakairi.",
+        backend="mlx-parakeet",
+        repo_id="ramakairi/parakeet-ultra-mlx",
+        revision="1cdea4c056d9a50eea95b8834f1dcd843f0cf8f3",
+        languages=PARAKEET_LANGUAGES,
+        size_hint="2.5 GB",
+        module="parakeet_mlx",
+        apple_silicon=True,
+        files=(
+            ModelFile(
+                "config.json", 244093, "4f469c2e92c981861f7ce6bcd940e608401d931e", "git-sha1"
+            ),
+            ModelFile(
+                "model.safetensors",
+                2508288816,
+                "6a3d5ef63b33d1815523ae8f31dbf2571f585e854e4bb5b0a624c73f150c2e0b",
             ),
         ),
     ),

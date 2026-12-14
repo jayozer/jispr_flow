@@ -69,6 +69,9 @@ class DarwinPasteboard:
         self._pasteboard = NSPasteboard.generalPasteboard()
         self._item_class = NSPasteboardItem
 
+    def change_count(self) -> int:
+        return int(self._pasteboard.changeCount())
+
     def snapshot(self) -> PasteboardItems:
         return snapshot_items(self._pasteboard)
 
