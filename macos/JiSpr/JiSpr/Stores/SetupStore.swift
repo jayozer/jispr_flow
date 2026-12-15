@@ -9,7 +9,8 @@ final class SetupStore {
     private var elapsedAtProcessing: Double?
     private var fieldUpdatedAt: TimeInterval?
     var practiceArrivalMS: Double? {
-        guard canFinish, let processingStart, let fieldUpdatedAt, fieldUpdatedAt >= processingStart else {
+        guard canFinish, practiceInserted, let processingStart, let fieldUpdatedAt,
+              fieldUpdatedAt >= processingStart else {
             return nil
         }
         return (fieldUpdatedAt - processingStart) * 1000 + (elapsedAtProcessing ?? 0)
@@ -75,8 +76,8 @@ final class SetupStore {
     private var cancelWhenStarted = false
     private var cancellationPreviousState: DownloadState?
     private var appliedSelection: Selection?
-    private var practiceRecordID: String?
-    private var practiceRecordText: String?
+    private var practiceInserted = false
+    private var practiceSucceeded = false
     private var practiceBaseline = ""
 
     private struct Selection: Equatable {
@@ -124,16 +125,24 @@ final class SetupStore {
     }
     var hasAppliedSelection: Bool { appliedSelection == currentSelection }
     var canFinish: Bool {
-        guard isOnline, phase == .practice, hasAppliedSelection, allPermissionsGranted,
-              practiceStarted, !practiceStartPending, practiceSawRecording, practiceRecordID != nil,
-              let record = practiceRecordText, !record.isEmpty else { return false }
-        let actual = practiceText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let baseline = practiceBaseline.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard actual != baseline else { return false }
-        if baseline.isEmpty { return actual == record }
-        guard actual.hasPrefix(baseline) else { return false }
-        return String(actual.dropFirst(baseline.count))
-            .trimmingCharacters(in: .whitespacesAndNewlines) == record
+        isOnline && phase == .practice && hasAppliedSelection && allPermissionsGranted
+            && practiceSucceeded
+    }
+    var practiceButtonTitle: String {
+        if practiceStartPending { return "Starting…" }
+        return practiceStarted ? "Try again" : "Start practice"
+    }
+    var practiceInstruction: String {
+        if canFinish { return "Your words arrived. Click Finish setup to continue." }
+        if !practiceStarted { return "Click Start practice to try your microphone. Any words will do." }
+        if practiceStartPending { return "Getting your speech model ready…" }
+        if engineState == .processing { return "JiSpr is turning your speech into text." }
+        if engineState == .error { return "Click Try again when you’re ready." }
+        if captureMode == "hands-free" { return "Say anything, then pause to insert your words." }
+        if engineState == .recording || engineState == .preview {
+            return "Say anything, then release \(hotkeyTitle) to insert your words."
+        }
+        return "Hold \(hotkeyTitle), say anything, then release the key."
     }
     var availableLanguages: [String] {
         let codes = phase == .models && selectedModel != nil
@@ -338,8 +347,7 @@ final class SetupStore {
             resetTiming()
             practiceSawRecording = true
             practiceBaseline = practiceText
-            practiceRecordID = nil
-            practiceRecordText = nil
+            practiceInserted = false
         }
         engineState = state
         engineDetail = detail
@@ -349,16 +357,25 @@ final class SetupStore {
     func setPracticeText(_ text: String, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard practiceText != text else { return }
         practiceText = text
-        if processingStart != nil { fieldUpdatedAt = now }
+        if processingStart != nil, fieldUpdatedAt == nil { fieldUpdatedAt = now }
+        checkPracticeInsertion()
     }
 
-    func receivePracticeDictation(id: String, text: String, appID: String? = nil) {
-        guard isOnline, phase == .practice, practiceStarted, practiceSawRecording,
-              !id.isEmpty, appID?.isEmpty != true else { return }
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        practiceRecordID = id
-        practiceRecordText = text
+    func receivePracticeDictation(inserted: Bool, appID: String?) {
+        guard isOnline, phase == .practice, practiceStarted, practiceSawRecording else { return }
+        // Frontmost app lookup can be unavailable even when the paste succeeds.
+        // Reject a known different destination and require evidence in this editor.
+        let destination = appID ?? ""
+        practiceInserted = inserted && (destination.isEmpty || destination == Bundle.main.bundleIdentifier)
+        checkPracticeInsertion()
+    }
+
+    private func checkPracticeInsertion() {
+        // The editor and engine update independently. Once both confirm delivery,
+        // editing the words or recording again shouldn't undo successful practice.
+        guard practiceInserted, practiceText != practiceBaseline,
+              !practiceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        practiceSucceeded = true
     }
 
     func finish() {
@@ -502,8 +519,8 @@ final class SetupStore {
         practiceSawRecording = false
         practiceText = ""
         practiceBaseline = ""
-        practiceRecordID = nil
-        practiceRecordText = nil
+        practiceInserted = false
+        practiceSucceeded = false
     }
 
     private func restoreCancellation(jobID: String) {

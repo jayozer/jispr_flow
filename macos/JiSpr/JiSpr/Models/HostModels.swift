@@ -67,6 +67,8 @@ struct HostMessage: Codable, Equatable, Sendable {
     let level: Double?
     let snapshot: HostSnapshot?
     let dictation: DictationRecord?
+    let inserted: Bool?
+    let app_id: String?
     let download: DownloadProgress?
     let running: Bool?
     let timing: DictationTiming?

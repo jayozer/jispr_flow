@@ -30,9 +30,11 @@ base behavior.
   and **Microphone**, with normal macOS requests and links to their settings.
 - Practice explicitly starts the selected engine and focuses a text editor.
   Instructions follow the configured hotkey or hands-free mode. The microphone
-  meter and recording state provide feedback. Finish requires a recording,
-  a new dictation event for JiSpr, and matching words arriving in that editor;
-  typing alone, a start reply, or clipboard-only fallback does not qualify.
+  meter and recording state provide feedback. In 0.1.4, Finish requires a
+  recording, a successful insertion and new nonblank text in the practice
+  editor. The insertion and field update may arrive in either order. Any
+  spoken phrase works. Manual typing alone, another known app, audio alone,
+  held text and clipboard-only delivery leave Finish disabled.
 - **Later** or closing the window cancels an active model operation and defers
   setup without marking it successful. Deferred setup does not automatically
   start the engine on a later launch. The menu still offers explicit Start
@@ -202,9 +204,11 @@ failure and state transitions have headless coverage.
 5. Apply the selection. Confirm existing writing style, Living Caret placement,
    and personalization remain. Check an environment-locked setting reports a
    clear error rather than pretending to save.
-6. Complete the three normal macOS permission requests. Start practice and
-   dictate into its field. Confirm recording, real text insertion, and Finish
-   gating; test both the configured shortcut and hands-free guidance if used.
+6. Complete the three normal macOS permission requests. Click Start practice.
+   Check that the instruction changes with the button. Dictate an arbitrary
+   sentence in the practice field and edit the result. Confirm that Finish
+   remains available. Try again should clear the check and the field.
+   Test both the configured shortcut and hands-free guidance if used.
 7. Finish, quit, and reopen: setup should stay completed and normal dictation
    should start. Separately test Later, reopening the guide, and closing during
    a download. Check Living Caret and Teach Me Once still behave as before.

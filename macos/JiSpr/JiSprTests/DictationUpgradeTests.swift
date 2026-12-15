@@ -130,7 +130,7 @@ final class DictationUpgradeTests: XCTestCase {
     }
 
     @MainActor
-    func testPracticeTimingRequiresMatchingTextAndResetsAtNewRecording() throws {
+    func testPracticeTimingRequiresInsertionAndResetsAtNewRecording() throws {
         let (setup, commands) = makeSetup()
         setup.applySelection()
         setup.receiveReply(id: commands.lastID("setup_apply"), result: ["applied": .bool(true)])
@@ -141,7 +141,13 @@ final class DictationUpgradeTests: XCTestCase {
         setup.markProcessing(elapsedMS: 17, now: 10)
         setup.setPracticeText("Expected", now: 10.2)
         XCTAssertNil(setup.practiceArrivalMS)
-        setup.receivePracticeDictation(id: "1", text: "Expected")
+        let event = try JSONDecoder().decode(HostMessage.self, from: Data("""
+        {"v":1,"event":"dictation","inserted":true,"app_id":"","dictation":null}
+        """.utf8))
+        XCTAssertNil(event.dictation)
+        setup.receivePracticeDictation(inserted: try XCTUnwrap(event.inserted), appID: event.app_id)
+        XCTAssertEqual(try XCTUnwrap(setup.practiceArrivalMS), 217, accuracy: 0.01)
+        setup.setPracticeText("Edited", now: 12)
         XCTAssertEqual(try XCTUnwrap(setup.practiceArrivalMS), 217, accuracy: 0.01)
         setup.updateEngine(state: .idle, detail: "", audioLevel: 0)
         setup.updateEngine(state: .recording, detail: "", audioLevel: 0.5)

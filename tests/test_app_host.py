@@ -6,6 +6,8 @@ import io
 import json
 
 from local_flow.app_host import AppHost, JSONLReporter, JSONLWriter
+from local_flow.personalization.corrections import MAX_REVIEW_CHARS
+from local_flow.pipeline import DictationResult
 from local_flow.settings.controller import SettingsController
 from local_flow.settings.service import SettingsService
 
@@ -50,6 +52,28 @@ def _controller(tmp_path, *, env=None) -> SettingsController:
 
 def _messages(output: io.StringIO) -> list[dict]:
     return [json.loads(line) for line in output.getvalue().splitlines()]
+
+
+def test_practice_insertion_signal_is_independent_of_review_text(tmp_path):
+    output = io.StringIO()
+    host = AppHost(
+        input_stream=io.StringIO(), output_stream=output, controller=_controller(tmp_path)
+    )
+    for words, inserted, app in [
+        ("Any phrase!", True, "com.acrobat.jispr"),
+        ("x" * (MAX_REVIEW_CHARS + 1), True, ""),
+        ("copied only", False, "com.acrobat.jispr"),
+        ("  ", True, "com.acrobat.jispr"),
+    ]:
+        host.reporter.dictation_completed(
+            DictationResult(words, words, words, words, inserted=inserted, app_id=app)
+        )
+    events = _messages(output)
+    assert [event["inserted"] for event in events] == [True, True, False, False]
+    assert events[0]["app_id"] == events[0]["dictation"]["app_id"] == "com.acrobat.jispr"
+    assert events[1]["app_id"] == ""
+    assert all(event["dictation"] is None for event in events[1:])
+    assert "x" * 100 not in output.getvalue()
 
 
 def _request(request_id: str, command: str, payload=None) -> str:

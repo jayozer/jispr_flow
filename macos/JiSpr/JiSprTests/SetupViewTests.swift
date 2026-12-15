@@ -31,8 +31,8 @@ final class SetupViewTests: XCTestCase {
                     model.continueToPractice()
                     model.startPractice()
                     model.updateEngine(state: .recording, detail: "Listening", audioLevel: 0.65)
-                    model.setPracticeText("JiSpr keeps my words on this Mac.")
-                    model.receivePracticeDictation(id: "example", text: "JiSpr keeps my words on this Mac.")
+                    model.setPracticeText("Check the weather in Tokyo.")
+                    model.receivePracticeDictation(inserted: true, appID: Bundle.main.bundleIdentifier)
                     model.updateEngine(state: .inserted, detail: "Text inserted", audioLevel: 0)
                 }
                 let content = SetupView(model: model)

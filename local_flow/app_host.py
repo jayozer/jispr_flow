@@ -238,7 +238,14 @@ class AppHost:
 
     def _publish_dictation(self, result: DictationResult) -> None:
         review = self.reviews.add(result)
-        self.writer.send("dictation", dictation=asdict(review) if review is not None else None)
+        # Practice needs an insertion acknowledgement even for text that
+        # exceeds the bounded Teach Me Once review. Never resend the words.
+        self.writer.send(
+            "dictation",
+            inserted=bool(result.inserted and result.final.strip()),
+            app_id=result.app_id,
+            dictation=asdict(review) if review is not None else None,
+        )
 
     def _publish_download(self, progress: dict) -> None:
         try:

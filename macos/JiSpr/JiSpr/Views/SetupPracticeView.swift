@@ -6,15 +6,11 @@ struct SetupPracticeView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Text("Let your words arrive").font(.title2.weight(.semibold))
-            Text(model.captureMode == "hands-free"
-                ? "Click Start practice, keep the cursor in the field, then speak and pause."
-                : "Click Start practice, hold \(model.hotkeyTitle), speak, and release the key.")
+            Text("Try dictation").font(.title2.weight(.semibold))
+            Text(model.practiceInstruction)
                 .foregroundStyle(.secondary)
-            Text("Try: “JiSpr keeps my words on this Mac.”")
-                .font(.headline)
             HStack {
-                Button(model.practiceStartPending ? "Starting…" : model.practiceStarted ? "Try again" : "Start practice") {
+                Button(model.practiceButtonTitle) {
                     fieldFocused = true
                     model.startPractice()
                 }
@@ -63,16 +59,13 @@ struct SetupPracticeView: View {
                         systemImage: "stopwatch"
                     )
                     .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
-                    .help("Approximate time until the matching text reached the practice field.")
+                    .help("Approximate time until text reached the practice field.")
                 }
             }
             if model.engineState == .error || model.engineState == .warning {
                 Label(model.engineDetail, systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.orange)
             }
-            Text("Finish becomes available after a real dictation arrives here. Choose Later whenever you need to pause.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
         .onChange(of: model.practiceStarted) {
             if model.practiceStarted { fieldFocused = true }
@@ -86,6 +79,7 @@ struct SetupPracticeView: View {
     }
 
     private var practiceStatus: String {
+        if model.canFinish { return "Practice complete" }
         if model.practiceStartPending || model.engineState == .offline {
             return model.engineDetail.isEmpty ? "Preparing speech recognition…" : model.engineDetail
         }

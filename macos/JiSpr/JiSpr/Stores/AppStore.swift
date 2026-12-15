@@ -529,10 +529,11 @@ final class AppStore {
             hasLastDictation = message.dictation != nil
             lastActionMessage = nil
             teachMeOnce.receiveDictation(message.dictation)
-            if let record = message.dictation,
-               record.appID == Bundle.main.bundleIdentifier {
-                setup.receivePracticeDictation(id: record.id, text: record.text, appID: record.appID)
-            }
+            // Older engines report successful insertion only through the review record.
+            setup.receivePracticeDictation(
+                inserted: message.inserted ?? (message.dictation != nil),
+                appID: message.app_id ?? message.dictation?.appID
+            )
         case "timing":
             lastTiming = message.timing
         case "comparison":

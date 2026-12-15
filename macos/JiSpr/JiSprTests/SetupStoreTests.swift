@@ -270,7 +270,7 @@ final class SetupStoreTests: XCTestCase {
         let (model, commands) = makeStore()
         enterPractice(model, commands: commands)
         model.setPracticeText("Hello JiSpr")
-        model.receivePracticeDictation(id: "unarmed", text: "Hello JiSpr")
+        model.receivePracticeDictation(inserted: true, appID: nil)
         XCTAssertFalse(model.canFinish)
         model.startPractice()
         model.updateEngine(state: .idle, detail: "Ready", audioLevel: 0.9)
@@ -282,17 +282,18 @@ final class SetupStoreTests: XCTestCase {
     }
 
     @MainActor
-    func testActualRecordingRecordAndMatchingChangedEditorTextAreAllRequired() {
+    func testAnyDictatedWordsEnableFinishAfterSuccessfulInsertion() {
         let (model, commands) = makeStore()
         enterPractice(model, commands: commands)
         model.startPractice()
         model.updateEngine(state: .recording, detail: "Listening", audioLevel: 0.6)
-        model.receivePracticeDictation(id: "record-1", text: "Hello JiSpr", appID: "com.example.test")
+        model.receivePracticeDictation(inserted: true, appID: Bundle.main.bundleIdentifier)
         XCTAssertFalse(model.canFinish)
-        model.setPracticeText("Different words")
+        model.setPracticeText("  \n")
         XCTAssertFalse(model.canFinish)
-        model.setPracticeText("Hello JiSpr\n")
+        model.setPracticeText("JiSpr keeps my works on the Mac")
         XCTAssertTrue(model.canFinish)
+        XCTAssertTrue(model.practiceInstruction.contains("Finish setup"))
         var completed = false
         model.onComplete = { completed = true }
         model.finish()
@@ -301,17 +302,71 @@ final class SetupStoreTests: XCTestCase {
     }
 
     @MainActor
-    func testEditorCanUpdateBeforeTheRealDictationEvent() {
+    func testEditorCanUpdateFirstAndCorrectionsNeverUndoSuccessfulPractice() {
         let (model, commands) = makeStore()
         enterPractice(model, commands: commands)
         model.startPractice()
+        model.setPracticeText("Earlier text")
         model.updateEngine(state: .recording, detail: "Listening", audioLevel: 0.5)
-        model.setPracticeText("Words arrived")
+        model.setPracticeText("Some words inserted before earlier text.")
         XCTAssertFalse(model.canFinish)
-        model.receivePracticeDictation(id: "record", text: "Words arrived")
+        model.receivePracticeDictation(inserted: true, appID: "")
         XCTAssertTrue(model.canFinish)
         model.setPracticeText("User edited the result")
+        XCTAssertTrue(model.canFinish)
+        model.updateEngine(state: .idle, detail: "", audioLevel: 0)
+        model.updateEngine(state: .recording, detail: "Listening", audioLevel: 0.5)
+        XCTAssertTrue(model.canFinish)
+        model.updateEngine(state: .idle, detail: "", audioLevel: 0)
+        model.startPractice()
+        XCTAssertEqual(model.practiceText, "")
         XCTAssertFalse(model.canFinish)
+    }
+
+    @MainActor
+    func testPracticeRejectsOtherAppsAndUninsertedOrStaleText() {
+        let (model, commands) = makeStore()
+        enterPractice(model, commands: commands)
+        model.startPractice()
+        model.setPracticeText("Already here")
+        model.updateEngine(state: .recording, detail: "", audioLevel: 1)
+        model.receivePracticeDictation(inserted: true, appID: nil)
+        XCTAssertFalse(model.canFinish)
+        model.updateEngine(state: .idle, detail: "", audioLevel: 0)
+        model.updateEngine(state: .recording, detail: "", audioLevel: 1)
+        model.setPracticeText("Typed manually")
+        XCTAssertFalse(model.canFinish)
+        model.receivePracticeDictation(inserted: true, appID: "com.example.other")
+        XCTAssertFalse(model.canFinish)
+        model.receivePracticeDictation(inserted: false, appID: Bundle.main.bundleIdentifier)
+        model.updateEngine(state: .copied, detail: "", audioLevel: 0)
+        XCTAssertFalse(model.canFinish)
+        model.updateEngine(state: .held, detail: "", audioLevel: 0)
+        XCTAssertFalse(model.canFinish)
+        model.endSession()
+        model.receivePracticeDictation(inserted: true, appID: nil)
+        XCTAssertFalse(model.canFinish)
+    }
+
+    @MainActor
+    func testPracticeInstructionsFollowButtonAndCaptureMode() {
+        let (model, commands) = makeStore()
+        enterPractice(model, commands: commands)
+        model.updateHotkey("f9")
+        XCTAssertEqual(model.practiceButtonTitle, "Start practice")
+        XCTAssertTrue(model.practiceInstruction.contains(model.practiceButtonTitle))
+        model.startPractice()
+        XCTAssertEqual(model.practiceButtonTitle, "Starting…")
+        XCTAssertFalse(model.practiceInstruction.contains("Start practice"))
+        model.updateEngine(state: .idle, detail: "", audioLevel: 0)
+        XCTAssertEqual(model.practiceButtonTitle, "Try again")
+        XCTAssertTrue(model.practiceInstruction.contains("Hold F9"))
+        XCTAssertFalse(model.practiceInstruction.contains("Start practice"))
+        model.updateEngine(state: .recording, detail: "", audioLevel: 0.5)
+        XCTAssertTrue(model.practiceInstruction.contains("release F9"))
+        model.updateCaptureMode("hands-free")
+        XCTAssertTrue(model.practiceInstruction.contains("pause"))
+        XCTAssertFalse(model.practiceInstruction.contains("F9"))
     }
 
     @MainActor
@@ -342,7 +397,7 @@ final class SetupStoreTests: XCTestCase {
         model.startPractice()
         model.updateEngine(state: .recording, detail: "Listening", audioLevel: 0.4)
         model.setPracticeText("Real words")
-        model.receivePracticeDictation(id: "record", text: "Real words")
+        model.receivePracticeDictation(inserted: true, appID: nil)
         XCTAssertTrue(model.canFinish)
         model.onWindowClosed()
         XCTAssertFalse(model.practiceStarted)

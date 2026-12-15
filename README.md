@@ -11,6 +11,39 @@ local LM Studio server, if enabled. Known cloud AI endpoints are refused.
 > The product is **JiSpr Flow**. The command and Python package remain
 > `local-flow` and `local_flow`.
 
+## One-click install or update on this Mac
+
+In Finder, double-click [Install JiSpr.command](<Install JiSpr.command>).
+It builds the current checkout, installs **JiSpr.app** in **Applications** and
+opens it. Update your checkout first if you want changes from another branch
+or machine. The installer leaves your Git branch and local edits in place.
+
+You need Apple Silicon, full Xcode, XcodeGen, uv, LM Studio and an Apple
+Development or Developer ID Application signing identity in Keychain. Open
+LM Studio once to make its `lms` command available. Run the installer as
+your usual Mac user. Finish any dictation before starting the update.
+
+- **Writing models.** The installer checks installed files even when the
+  models are unloaded. It downloads only missing S1-mini MLX 8-bit and
+  Qwen4 35B-A3B Q4_K_M models through LM Studio. Allow about 38 GB for
+  the two downloads plus space for the build. It keeps your selected
+  writing backend and leaves model loading to LM Studio.
+- **Permissions.** The installer uses the existing app's signing certificate.
+  If it cannot match that identity it stops before replacing JiSpr. On
+  releases that support permission checks, it compares Microphone,
+  Accessibility and Input Monitoring before and after the swap. Lost access
+  or a launch failure triggers a rollback. First installs still require
+  your [macOS approvals](#4-grant-permissions-then-restart-the-app).
+- **Cleanup.** After launch, the installer keeps the previous app as a ZIP in
+  `~/Library/Application Support/JiSpr/Rollback/`. It moves older managed
+  backups and obsolete project disk images to Trash. It also checks the
+  Applications folders, Desktop, Downloads and Xcode build folders for other
+  JiSpr copies at the same version or earlier. It skips links and newer builds.
+  The installer leaves personal settings, speech models and history in place.
+
+For a preview without downloading, building or replacing the app, run
+`"./Install JiSpr.command" --dry-run` from the repository root.
+
 ## Ultra-fast local setup: Parakeet + S1-mini MLX
 
 For responsive English dictation on Apple Silicon, pair **Parakeet v3** for
@@ -181,7 +214,8 @@ ls macos/JiSpr             # exists — this directory IS the native app
 
 If `macos/JiSpr/` is missing you do **not** have the app; fix the remote/branch above.
 
-**3. Build and launch the app** — one command does the whole thing:
+**3. Install the bundled app** with the [one-click installer](#one-click-install-or-update-on-this-mac).
+For a development build running the engine from this checkout, use the following command.
 
 ```bash
 ./script/bootstrap.sh
@@ -343,8 +377,9 @@ Choose **Apply and continue** to save the verified local model and language.
 Browsing and downloading leave your preferences unchanged. New setups can use
 local rules for cleanup without configuring LM Studio. The next pages walk
 through Accessibility, Input Monitoring, and Microphone access, then a practice
-dictation. Finish becomes available after your actual dictated words arrive in
-the practice field.
+dictation. Click **Start practice** and say anything. When JiSpr inserts your
+words in the practice field, **Finish setup** becomes available. Editing the
+result keeps Finish enabled. **Try again** clears the field for a fresh attempt.
 
 Choose **Later** to pause setup. Reopen it through **JiSpr → Guided Setup &
 Models…**, or use **Settings → Models → Manage Models…** for downloads. Deferred
